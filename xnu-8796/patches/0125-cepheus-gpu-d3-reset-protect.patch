@@ -1,0 +1,253 @@
+diff --git a/bsd/dev/cepheus_gpu.c b/bsd/dev/cepheus_gpu.c
+index 137fb85..bd39c7d 100644
+--- a/bsd/dev/cepheus_gpu.c
++++ b/bsd/dev/cepheus_gpu.c
+@@ -842,9 +842,9 @@ gpu_core_wr_ok(uint32_t off)
+ {
+ 	static const struct { uint16_t first, last; } ok[] = {
+ 		{ 0x0011, 0x0011 }, { 0x0016, 0x0016 }, { 0x001f, 0x001f },     /* RBBM: GBIF QoS, GBIF halt, hang detection */
+-		{ 0x0037, 0x0038 },                                             /* RBBM_INT_CLEAR_CMD, RBBM_INT_0_MASK */
++		{ 0x0037, 0x0038 }, { 0x0043, 0x0043 },                         /* RBBM_INT_CLEAR_CMD, RBBM_INT_0_MASK, RBBM_SW_RESET_CMD */
+ 		{ 0x0800, 0x0802 }, { 0x0807, 0x0808 }, { 0x0830, 0x0831 },     /* CP_RB_BASE, _CNTL, _WPTR, CP_SQE_CNTL, _INSTR_BASE */
+-		{ 0x0842, 0x0842 }, { 0x08c1, 0x08c3 }, { 0x098d, 0x098d },     /* CP: address mode, ROQ and pool sizes, AHB */
++		{ 0x0842, 0x0842 }, { 0x084f, 0x086f }, { 0x08c1, 0x08c3 }, { 0x098d, 0x098d },     /* CP: address mode, PROTECT, ROQ and pool sizes, AHB */
+ 		{ 0x0c01, 0x0c01 }, { 0x0e00, 0x0e00 }, { 0x0e05, 0x0e0e }, { 0x0e17, 0x0e19 },         /* VSC, UCHE */
+ 		{ 0x3c03, 0x3c06 }, { 0x3c45, 0x3c45 },                         /* GBIF_QSB_SIDE0..3, GBIF_HALT */
+ 		{ 0x8601, 0x8601 }, { 0x8e05, 0x8e05 }, { 0x9601, 0x9601 }, { 0x9e00, 0x9e01 },         /* GRAS, RB, VPC, PC */
+@@ -1874,13 +1874,41 @@ au_submit(const char *what, const uint32_t *pkt, uint32_t n)
+ 	return AU_RUN(what, s);
+ }
+ 
++/* Registers that the packets of a process may not write or (bit 31) not even read: a630_protect of Linux, used for the A640 */
++static void
++au_protect(void)
++{
++#define AU_RD(a, n)     ((uint32_t)(n) << 18 | (a))
++#define AU_NO(a, n)     (1u << 31 | AU_RD(a, n))
++	static const uint32_t regs[32] = {
++		AU_RD(0x0000, 0x4ff), AU_RD(0x0501, 5), AU_RD(0x050b, 0x2f4), AU_NO(0x050e, 0), AU_NO(0x0510, 0), AU_NO(0x0534, 0),
++		AU_NO(0x0800, 0x82), AU_NO(0x08a0, 8), AU_NO(0x08ab, 0x24), AU_RD(0x08de, 0xae), AU_NO(0x0900, 0x4d), AU_NO(0x098d, 0x272),
++		AU_NO(0x0e00, 1), AU_NO(0x0e03, 0xc), AU_NO(0x3c00, 0xc3), AU_RD(0x3cc4, 0x1fff), AU_NO(0x8630, 0x1cf), AU_NO(0x8e00, 0),
++		AU_NO(0x8e08, 0), AU_NO(0x8e50, 0x1f), AU_NO(0x9624, 0x1db), AU_NO(0x9e70, 1), AU_NO(0x9e78, 0x187), AU_NO(0xa630, 0x1cf),
++		AU_NO(0xae02, 0), AU_NO(0xae50, 0x32f), AU_NO(0xb604, 0), AU_NO(0xbe02, 1), AU_NO(0xbe20, 0x17df), AU_NO(0xf000, 0xbff),
++		AU_RD(0xfc00, 0x1fff), AU_NO(0x11c00, 0),
++	};
++	unsigned kept = 0;
++	for (unsigned i = 0; i < 33; ++i) {             /* first the control: on, fault, and the last range has no end */
++		volatile uint32_t *p = gpu_ptr(AU_CORE(i ? 0x84f + i : 0x84f), true, false, 0xffffffffu);
++		const uint32_t v = i ? regs[i - 1] : 0xb;
++		if (p) {
++			*p = v;
++			__asm__ volatile ("dsb sy" ::: "memory");
++			kept += *p == v;
++		}
++	}
++	printf("CEPHEUS GPU: auto: proteccion de registros: %u de 33\n", kept);
++}
++
++/* From a stopped CP to ME_INIT. Also after a reset. */
+ static bool
+-au_cp(const uint8_t *sqe)
++au_cp_start(void)
+ {
+ #define AU_C(w, v)      AU_W(AU_CORE(w), v)
+ 	static const struct au_step hw[] = {
+-		AU_P(AU_CORE(0x808), 1, 0, 1),                          /* the CP has not started */
+-		AU_C(0x3c45, 0), AU_C(0x16, 0), AU_C(0xf803, 0), AU_C(0xf800, 0), AU_C(0xf801, 0), AU_C(0xf802, 0),
++		AU_C(0x3c45, 0), AU_C(0x16, 0),
++		AU_WO(AU_CORE(0xf803), 0), AU_WO(AU_CORE(0xf800), 0), AU_WO(AU_CORE(0xf801), 0), AU_WO(AU_CORE(0xf802), 0),     /* TrustZone's after the zap */
+ 		AU_C(0x842, 1), AU_C(0xc01, 1), AU_C(0x8601, 1), AU_C(0x8e05, 1), AU_C(0x9e01, 1), AU_C(0xbe05, 1), AU_C(0xa601, 1),
+ 		AU_C(0x9601, 1), AU_C(0xe00, 1), AU_C(0xae01, 1), AU_C(0xb601, 1), AU_C(0xf810, 1),
+ 		AU_C(0x3c03, 0x00071620), AU_C(0x3c04, 0x00071620), AU_C(0x3c05, 0x00071620), AU_C(0x3c06, 0x00071620), AU_C(0x11, 3),
+@@ -1891,26 +1919,38 @@ au_cp(const uint8_t *sqe)
+ 		AU_WO(AU_CORE(0x8c2), 0x02000140), AU_C(0x8c1, 0x8040362c), AU_P(AU_CORE(0x8c2), 0xffffffff, 0x02000140, 1),
+ 		AU_C(0x8c3, 128), AU_C(0x9e00, 0x00180000), AU_C(0x98d, 1), AU_C(0x1f, 0x401fffff), AU_C(0xe19, 1), AU_C(0x38, 0),
+ 		AU_C(0x830, AU_VA_GPU), AU_C(0x831, 0), AU_C(0x800, AU_VA_GPU + 0x8000), AU_C(0x801, 0), AU_C(0x802, 0x0800020c),
+-		AU_WO(AU_CORE(0x37), 0xffffffff), AU_WO(AU_CORE(0x808), 1),
++		AU_WO(AU_CORE(0x37), 0xffffffff),
+ 	};
++	static const struct au_step go[] = { AU_WO(AU_CORE(0x808), 1) };
+ 	static const uint32_t me_init[] = { 0x70c80008, 0x2f, 3, 0x20000000, 0, 0, 0, 0, 0 };
++	if (!AU_RUN("registros de la GPU", hw)) {
++		return false;
++	}
++	au_protect();
++	return AU_RUN("CP en marcha", go) && au_submit("CP_ME_INIT", me_init, 9);
++}
++
++static bool
++au_cp(const uint8_t *sqe)
++{
++	static const struct au_step off[] = { AU_P(AU_CORE(0x808), 1, 0, 1) };
+ 	au_desc(AU_GL1, (gpu_ram_pa + AU_GL2) | 3);
+ 	au_desc(AU_GL2 + 8 * (AU_VA_GPU >> 21), (gpu_ram_pa + AU_GL3) | 3);
+ 	au_pages(AU_GL3, AU_SQE, 16, AU_RO);                        /* firmware and ring */
+ 	au_pages(AU_GL3 + 8 * 16, AU_DATA, 1, AU_USER);
+ 	memcpy(au_ram(AU_SQE), sqe + 4, AU_SQE_SIZE - 4);           /* the first word is the header of the file */
+ 	au_flush(AU_GL1, AU_ZAP - AU_GL1);
+-	return au_bank(0, AU_GL1, 0x1167) && au_stream(0x84010000u, 0x84017fffu, 0) && AU_RUN("registros de la GPU", hw) &&
+-	       au_submit("CP_ME_INIT", me_init, 9);
++	return AU_RUN("CP sin arrancar", off) && au_bank(0, AU_GL1, 0x1167) && au_stream(0x84010000u, 0x84017fffu, 0) && au_cp_start();
+ }
+ 
+ static bool
+-au_secure_and_test(const uint8_t *zap)
++au_secure_and_write(void)
+ {
+ 	static const uint32_t secure[] = { 0x70e60001, 0 };
+ 	static const uint32_t write[] = { 0x703d8003, AU_VA_DATA, 0, 0xcafe0640 };
+-	memcpy(au_ram(AU_ZAP), zap, AU_ZAP_SIZE);
+-	if (!gpu_cmd_zap("9c000") || !au_submit("CP_SET_SECURE_MODE", secure, 2) || !au_submit("CP_MEM_WRITE", write, 4)) {
++	*(volatile uint32_t *)au_ram(AU_DATA) = 0;
++	au_flush(AU_DATA, 0x40);
++	if (!au_submit("CP_SET_SECURE_MODE", secure, 2) || !au_submit("CP_MEM_WRITE", write, 4)) {
+ 		return false;
+ 	}
+ 	au_flush(AU_DATA, 0x40);
+@@ -1919,6 +1959,13 @@ au_secure_and_test(const uint8_t *zap)
+ 	return v == 0xcafe0640u;
+ }
+ 
++static bool
++au_secure_and_test(const uint8_t *zap)
++{
++	memcpy(au_ram(AU_ZAP), zap, AU_ZAP_SIZE);
++	return gpu_cmd_zap("9c000") && au_secure_and_write();
++}
++
+ static bool job_ready;
+ 
+ static void
+@@ -1943,8 +1990,11 @@ gpu_cmd_auto(void)
+  * D2: one job after another, each with a fence in RAM, a time limit and (optional) the interrupt of the GPU, SPI 300.
+  * g gic           state of the three interrupts in the GIC, read only
+  * g run N [irq]   N jobs in a row, by polling or by sleeping until the interrupt
+- * g bad mem|op    a write to an address that is not mapped | an opcode that does not exist. After "op" the CP stays stopped: until
+- *                 the next boot nothing else is sent to the GPU (the reset is D3)
++ * g bad WHAT      mem: a write to an address that is not mapped; op: an opcode that does not exist; reg: a write to a protected
++ *                 register (the value it already has); hang: a wait that never ends
++ *
++ * D3: a job that does not finish, or an error of the CP, resets the GPU (g reset does it by hand): everything on the GX side except
++ * the GMU, the SMMU and the zap, which stays loaded. If the reset fails nothing else is sent until the next boot.
+  */
+ #define GIC_PA          0x17a00000u
+ #define GIC_GPU         (32 + 300)
+@@ -2040,11 +2090,32 @@ job_done(void)
+ 	return *(volatile uint32_t *)au_ram(JOB_FENCE) == job_seq;
+ }
+ 
++static bool
++job_reset(void)
++{
++	static const struct au_step halt[] = {
++		AU_WO(AU_CORE(0x808), 3), AU_WO(AU_CORE(0x38), 0),                                              /* CP */
++		AU_WO(AU_CORE(0x16), 1), AU_P(AU_CORE(0x17), 1, 1, 100000),                                     /* bus, GX side */
++		AU_WO(AU_CORE(0x3c45), 1), AU_P(AU_CORE(0x3c46), 1, 1, 100000),                                 /* new requests */
++		AU_WO(AU_CORE(0x3c45), 2), AU_P(AU_CORE(0x3c46), 2, 2, 100000), AU_WO(AU_CORE(0x3c45), 0),      /* the rest */
++		AU_WO(AU_CORE(0x43), 1),
++	};
++	static const struct au_step up[] = {
++		AU_WO(AU_CORE(0x43), 0), AU_P(AU_CORE(0x210), 0xfffffffe, 0, 1000),
++		AU_P(AU_CORE(0x806), 0xffffffff, 0, 1), AU_P(AU_CORE(0x807), 0xffffffff, 0, 1),                 /* the reset did happen */
++	};
++	if (!AU_RUN("reinicio: GPU parada", halt)) {
++		return false;
++	}
++	delay(100);
++	return AU_RUN("reinicio: GPU de vuelta", up) && au_cp_start() && au_secure_and_write();
++}
++
+ /* Sends n words plus the fence and waits. The caller is the only one that uses the GPU (the console thread). */
+ static bool
+ job_run(const uint32_t *pkt, uint32_t n, bool irq)
+ {
+-	uint32_t at = job_reg(0x807), end, ints, fsr, seen = job_irqs;
++	uint32_t at = job_reg(0x807), end, ints, fsr, seen = job_irqs, cp = 0;
+ 	const uint32_t fence[5] = {
+ 		0x70460004, 4u | (irq ? 1u << 31 : 0), AU_VA_DATA + (JOB_FENCE - AU_DATA), 0, ++job_seq,       /* CP_EVENT_WRITE, CACHE_FLUSH_TS */
+ 	};
+@@ -2078,29 +2149,30 @@ job_run(const uint32_t *pkt, uint32_t n, bool irq)
+ 		} else {
+ 			delay(5);
+ 		}
+-		if (job_done() || (job_reg(0x201) & JOB_ERRORS)) {
++		if (job_done() || (job_reg(0x201) & JOB_ERRORS) || (cp |= job_reg(0x823))) {      /* errors of the CP: not in 0x201 (measured) */
+ 			break;
+ 		}
+ 		now = mach_absolute_time();
+ 	} while (now < limit);
+ 	bool done = job_done();
++	cp |= job_reg(0x823);
+ 	ints = job_reg(0x201);
+ 	fsr = gpu_rd(gpu_smmu, 0x8058);
+ 	if (irq) {
+ 		*gic_reg(0x180 + GIC_GPU / 32 * 4) = 1u << (GIC_GPU % 32);
+ 	}
+ 	(void)job_wr(AU_CORE(0x37), ints);
+-	if (done && !(ints & JOB_ERRORS) && !(fsr & 0xfffff9ffu)) {
++	if (done && !cp && !(ints & JOB_ERRORS) && !(fsr & 0xfffff9ffu)) {
+ 		return true;
+ 	}
+ 	printf("CEPHEUS GPU: orden %u: %s; int %08x cp_int %08x fallo_cp %08x estado %08x/%08x rptr %x wptr %x smmu %08x en %08x%08x\n", job_seq,
+-	    done ? "ha acabado con errores" : "NO HA ACABADO", ints, job_reg(0x823), job_reg(0x821), job_reg(0x210), job_reg(0x213),
++	    done ? "ha acabado con errores" : "NO HA ACABADO", ints, cp, job_reg(0x821), job_reg(0x210), job_reg(0x213),
+ 	    job_reg(0x806), job_reg(0x807), fsr, gpu_rd(gpu_smmu, 0x8064), gpu_rd(gpu_smmu, 0x8060));
+ 	(void)job_wr(0x2ca8058, 0xffffffffu);
+-	if (!done || (ints & JOB_ERRORS)) {
+-		job_dead = true;
+-		(void)job_wr(AU_CORE(0x38), 0);
+-		printf("CEPHEUS GPU: la GPU no recibe mas ordenes hasta el proximo arranque; iOS sigue con la CPU\n");
++	if (!done || cp || (ints & JOB_ERRORS)) {
++		job_dead = !job_reset();
++		printf("CEPHEUS GPU: %s\n", job_dead ? "la GPU no recibe mas ordenes hasta el proximo arranque; iOS sigue con la CPU" :
++		    "=== GPU RECUPERADA ===");
+ 	}
+ 	return false;
+ }
+@@ -2162,13 +2234,21 @@ gpu_cmd_bad(const char *args)
+ {
+ 	static const uint32_t mem[4] = { 0x703d8003, 0x20000000, 0, 0xbad };
+ 	static const uint32_t op[1] = { 0x707f0000 | 1u << 15 };          /* opcode 0x7f, no words */
+-	const bool is_mem = gpu_cmd(args, " mem") != NULL;
+-	if (!is_mem && !gpu_cmd(args, " op")) {
+-		printf("CEPHEUS GPU: uso: g bad mem | g bad op\n");
++	static const uint32_t reg[2] = { 0x400e0001, 1 };                 /* 0xe00 = 1 */
++	static const uint32_t hang[7] = { 0x70bc8006, 3 | 1u << 4, AU_VA_DATA + 0x80, 0, 1, 0xffffffff, 16 };     /* CP_WAIT_REG_MEM */
++	static const struct { const char *name; const uint32_t *pkt; uint32_t n; } bad[] = {
++		{ " mem", mem, 4 }, { " op", op, 1 }, { " reg", reg, 2 }, { " hang", hang, 7 },
++	};
++	unsigned i = 0;
++	while (i < 4 && !gpu_cmd(args, bad[i].name)) {
++		++i;
++	}
++	if (i == 4) {
++		printf("CEPHEUS GPU: uso: g bad mem | op | reg | hang\n");
+ 		return;
+ 	}
+ 	if (job_ok()) {
+-		bool passed = job_run(is_mem ? mem : op, is_mem ? 4 : 1, false);
++		bool passed = job_run(bad[i].pkt, bad[i].n, false);
+ 		printf("CEPHEUS GPU: bad: %s\n", passed ? "la GPU no ha avisado del fallo" : "fallo detectado, el kernel sigue");
+ 	}
+ }
+@@ -2213,6 +2293,11 @@ cepheus_gpu_console(const char *line)
+ 		gpu_cmd_gic();
+ 	} else if (gpu_cmd(line, "run")) {
+ 		gpu_cmd_run(gpu_cmd(line, "run"));
++	} else if (gpu_cmd(line, "reset")) {
++		if (job_ok()) {
++			job_dead = !job_reset();
++			printf("CEPHEUS GPU: %s\n", job_dead ? "reinicio FALLIDO: la GPU queda parada hasta el proximo arranque" : "=== GPU RECUPERADA ===");
++		}
+ 	} else if (gpu_cmd(line, "bad")) {
+ 		gpu_cmd_bad(gpu_cmd(line, "bad"));
+ 	} else if (gpu_cmd(line, "scm")) {
+@@ -2220,7 +2305,7 @@ cepheus_gpu_console(const char *line)
+ 	} else if (line[0] == 'r' && (line[1] == 0 || line[1] == ' ')) {
+ 		gpu_read(line + 1);
+ 	} else {
+-		printf("CEPHEUS GPU: comandos: survey | g1 | smmu [map|cb N|wtest|gtest] | r | w | wq | wm | poll | ram | rr | rw | el | scm | zap | auto | gic | run N [irq] | bad mem/op\n");
++		printf("CEPHEUS GPU: comandos: survey | g1 | smmu [map|cb N|wtest|gtest] | r | w | wq | wm | poll | ram | rr | rw | el | scm | zap | auto | gic | run N [irq] | reset | bad mem/op/reg/hang\n");
+ 	}
+ }
+ 

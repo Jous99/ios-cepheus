@@ -1,0 +1,51 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 7edff00..ff06031 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1006,6 +1006,23 @@ bsd_init(void)
+ 	}
+ #endif /* DEVFS */
+ 
++#if defined(ARM64_BOARD_CONFIG_CEPHEUS)
++	{
++		/*
++		 * M2: the ramdisk of cust (/dev/md0) is also an HFS+ volume with the Metal plugin. It is mounted read only on a folder
++		 * that is empty in iOS, so nothing is written to the root volume. Same call as imageboot_pivot_image().
++		 */
++		uint32_t metal = 0;
++		if (PE_parse_boot_argn("cepheusmetal", &metal, sizeof(metal)) && metal == 2) {
++			char md0[] = "/dev/md0";
++			char *md0p = md0;
++			int metal_err = kernel_mount("hfs", NULLVP, NULLVP, "/Developer", &md0p, 0, MNT_RDONLY | MNT_DONTBROWSE | MNT_NOSUID,
++			    KERNEL_MOUNT_NOAUTH | KERNEL_MOUNT_BASESYSTEMROOT, vfs_context_kernel());
++			printf("CEPHEUS METAL: volume of the plugin on /Developer: error %d\n", metal_err);
++		}
++	}
++#endif
++
+ #if CONFIG_BASESYSTEMROOT
+ #if CONFIG_IMAGEBOOT
+ 	if (bsdmgroot_bootable()) {
+diff --git a/iokit/Kernel/arm/NabuMetal.cpp b/iokit/Kernel/arm/NabuMetal.cpp
+index b10ba09..321910e 100644
+--- a/iokit/Kernel/arm/NabuMetal.cpp
++++ b/iokit/Kernel/arm/NabuMetal.cpp
+@@ -5,7 +5,8 @@
+  * boot (measured: 300 searches). The loop ends as soon as the service exists.
+  *
+  * boot-arg cepheusmetal: 0 (default) nothing; 1 the service alone: Metal finds no plugin and the CPU keeps drawing; 2 also the
+- * name of the plugin, which Metal loads from /System/Library/Extensions/<MetalPluginName>.bundle.
++ * name of the plugin, which Metal loads from /System/Library/Extensions/<MetalPluginName>.bundle. Here it is in the volume that
++ * bsd_init mounts on /Developer, so the root volume is not touched.
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -31,7 +32,7 @@ IOAcceleratorES::start(IOService *provider)
+ 		return false;
+ 	}
+ 	if (mode == 2) {
+-		setProperty("MetalPluginName", "CepheusMetal");
++		setProperty("MetalPluginName", "../../../Developer/CepheusMetal");
+ 		setProperty("MetalPluginClassName", "CepheusMetalDevice");
+ 	}
+ 	registerService();
