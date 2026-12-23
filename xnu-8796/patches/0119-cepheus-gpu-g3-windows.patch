@@ -1,0 +1,180 @@
+diff --git a/bsd/dev/cepheus_gpu.c b/bsd/dev/cepheus_gpu.c
+index b1d5799..6e8078c 100644
+--- a/bsd/dev/cepheus_gpu.c
++++ b/bsd/dev/cepheus_gpu.c
+@@ -21,6 +21,10 @@
+  * Writable: gpucc, GMU and SMMU (they only serve the GPU) once g g1 has powered them; in the GCC only wm, only on the GPU
+  * registers of gpu_gcc_wm_ok and only on their listed bits. gcc_gpu_cfg_ahb_clk (0x71004) is left out on purpose: turning
+  * it off would hang every access to the gpucc.
++ * G3 (0119): r, w, wm and poll also reach the windows below, with their own rules (gpu_g3_ok):
++ *   PDC of the GPU            0xb290000 (config) and 0xb490000 (sequencer): read; write only what a6xx_gmu_rpmh_init writes
++ *   GPU core                  0x2c00000..0x2c3ffff: read only, and only while the GX domain is powered (else the bus hangs)
++ *   cmd-db pointer, cmd-db    0xc3f000c (address, size) and RAM 0x85f20000..0x85f3ffff: read only
+  * Windows: GCC 0x100000..0x1fffff always; gpucc 0x2c90000..0x2c98fff only while gcc_gpu_cfg_ahb_clk is running (reading
+  * it with that clock off would hang the bus); the GMU 0x2c6a000..0x2c8ffff only once G1 has left it readable. Offsets and bits come from the Linux
+  * drivers/clk/qcom/gcc-sm8150.c and gpucc-sm8150.c; the base of the gpucc is the one of cepheus.dts.
+@@ -49,6 +53,15 @@ void cepheus_gpu_console(const char *line);
+ #define GPU_GMU_SIZE    0x00026000u
+ #define GPU_SMMU_PA     0x02ca0000u         /* kgsl-smmu (ARM MMU-500) */
+ #define GPU_SMMU_SIZE   0x00010000u
++#define GPU_PDC_PA      0x0b290000u         /* kgsl_gmu_pdc_cfg */
++#define GPU_PDCSEQ_PA   0x0b490000u         /* kgsl_gmu_pdc_seq */
++#define GPU_PDC_SIZE    0x00010000u         /* each of the two */
++#define GPU_CORE_PA     0x02c00000u         /* kgsl_3d0_reg_memory */
++#define GPU_CORE_SIZE   0x00040000u
++#define GPU_DBPTR_PA    0x0c3f000cu         /* qcom,cmd-db node of the phone: address and size of the cmd-db */
++#define GPU_DBPTR_SIZE  0x00000008u
++#define GPU_CMDDB_PA    0x85f20000u         /* cmd-db, in RAM; inside the no-map region xbl_aop_mem of the phone */
++#define GPU_CMDDB_SIZE  0x00020000u
+ #define GPU_CBCR_OFF    (1u << 31)          /* branch status: 1 = clock off */
+ #define GPU_CBCR_EN     (1u << 0)
+ #define GPU_GDSC_PWR_ON (1u << 31)          /* GDSCR status: 1 = domain powered */
+@@ -82,6 +95,21 @@ static const struct gpu_reg gpu_cc_br[] = {
+ 
+ static vm_offset_t gpu_gcc, gpu_cc, gpu_gmu, gpu_smmu;
+ 
++/* Windows of G3; gpu_window() numbers them from GPU_WIN_G3 in this order. Mapped on first use, as device memory (also the
++ * cmd-db, so that the CPU never reads it speculatively). */
++#define GPU_WIN_G3      5
++enum { G3_PDC, G3_PDCSEQ, G3_CORE, G3_DBPTR, G3_CMDDB, G3_COUNT };
++static struct {
++	uint32_t pa, size;
++	vm_offset_t va;
++} gpu_g3[G3_COUNT] = {
++	[G3_PDC] = { GPU_PDC_PA, GPU_PDC_SIZE, 0 },
++	[G3_PDCSEQ] = { GPU_PDCSEQ_PA, GPU_PDC_SIZE, 0 },
++	[G3_CORE] = { GPU_CORE_PA, GPU_CORE_SIZE, 0 },
++	[G3_DBPTR] = { GPU_DBPTR_PA, GPU_DBPTR_SIZE, 0 },
++	[G3_CMDDB] = { GPU_CMDDB_PA, GPU_CMDDB_SIZE, 0 },
++};
++
+ static bool
+ gpu_map(void)
+ {
+@@ -662,10 +690,13 @@ gpu_smmu_cmd(const char *a)
+ 	}
+ }
+ 
+-/* Which window an address belongs to: 1 = GCC, 2 = gpucc, 3 = GMU, 4 = SMMU, 0 = none. */
++/* Which window an address belongs to: 1 = GCC, 2 = gpucc, 3 = GMU, 4 = SMMU, GPU_WIN_G3 + n = gpu_g3[n], 0 = none. */
+ static int
+ gpu_window(uint32_t a)
+ {
++	if (a + 4 < a) {                        /* the last word: a + 4 wraps to 0 and would pass the checks below */
++		return 0;
++	}
+ 	if (a >= GPU_GCC_PA && a + 4 <= GPU_GCC_PA + GPU_GCC_SIZE) {
+ 		return 1;
+ 	}
+@@ -678,9 +709,16 @@ gpu_window(uint32_t a)
+ 	if (a >= GPU_SMMU_PA && a + 4 <= GPU_SMMU_PA + GPU_SMMU_SIZE) {
+ 		return 4;
+ 	}
++	for (int i = 0; i < G3_COUNT; ++i) {
++		if (a >= gpu_g3[i].pa && a - gpu_g3[i].pa <= gpu_g3[i].size - 4) {
++			return GPU_WIN_G3 + i;
++		}
++	}
+ 	return 0;
+ }
+ 
++static volatile uint32_t *gpu_ptr(uint32_t a, bool write, bool rmw, uint32_t mask);
++
+ static void
+ gpu_read(const char *args)
+ {
+@@ -707,26 +745,12 @@ gpu_read(const char *args)
+ 	}
+ 	for (uint32_t i = 0; i < n; ++i) {
+ 		uint32_t a = addr + 4 * i;
+-		int w = gpu_window(a);
+-		if (w == 0) {
+-			printf("CEPHEUS GPU: r %#09x: fuera de las ventanas permitidas (GCC 0x100000-0x1fffff, gpucc 0x2c90000-0x2c98fff, GMU 0x2c6a000-0x2c8ffff, SMMU 0x2ca0000-0x2caffff)\n", a);
+-			return;
+-		}
+-		if (w == 2 && !gpu_cc_readable()) {
+-			printf("CEPHEUS GPU: r %#09x: gpucc no se puede leer ahora (gcc_gpu_cfg_ahb_clk apagado)\n", a);
++		volatile uint32_t *p = gpu_ptr(a, false, false, 0);     /* says why if it may not be read */
++		if (!p) {
+ 			return;
+ 		}
+-		if (w == 3 && !gpu_gmu_readable()) {
+-			printf("CEPHEUS GPU: r %#09x: el GMU no se puede leer ahora (falta ejecutar g g1)\n", a);
+-			return;
+-		}
+-		if (w == 4 && !gpu_gmu_readable()) {
+-			printf("CEPHEUS GPU: r %#09x: la SMMU no se puede leer ahora (falta ejecutar g g1)\n", a);
+-			return;
+-		}
+-		uint32_t v = w == 1 ? gpu_rd(gpu_gcc, a - GPU_GCC_PA) :
+-		    w == 2 ? gpu_rd(gpu_cc, a - GPU_CC_PA) :
+-		    w == 3 ? gpu_rd(gpu_gmu, a - GPU_GMU_PA) : gpu_rd(gpu_smmu, a - GPU_SMMU_PA);
++		uint32_t v = *p;
++		__asm__ volatile ("dmb oshld" ::: "memory");
+ 		printf("CEPHEUS GPU: r %#09x = %08x\n", a, v);
+ 	}
+ }
+@@ -786,6 +810,52 @@ gpu_cmd(const char *line, const char *name)
+ 	return line + n;
+ }
+ 
++/* PDC registers that Linux writes for the A640 (a6xx_gmu_rpmh_init), as byte offsets. */
++static bool
++gpu_pdc_wr_ok(int n, uint32_t off)
++{
++	if (n == G3_PDCSEQ) {
++		return off <= 0x10u;                    /* SEQ_MEM_0, 5 words */
++	}
++	return n == G3_PDC && (off == 0x4500u || off == 0x4520u ||      /* ENABLE_PDC, SEQ_START_ADDR */
++	       (off >= 0x55c8u && off <= 0x55fcu) ||                    /* TCS1: control and three commands */
++	       (off >= 0x5758u && off <= 0x578cu));                     /* TCS3: the same */
++}
++
++/* May word a of gpu_g3[n] be accessed now? Maps the window the first time. */
++static bool
++gpu_g3_ok(int n, uint32_t a, bool write)
++{
++	if (write && !gpu_pdc_wr_ok(n, a - gpu_g3[n].pa)) {
++		printf("CEPHEUS GPU: %#09x: esa direccion es de solo lectura\n", a);
++		return false;
++	}
++	if (n == G3_CORE) {
++		if (!gpu_gmu_readable()) {
++			printf("CEPHEUS GPU: %#09x: la GPU necesita el dominio CX (ejecuta g g1 antes)\n", a);
++			return false;
++		}
++		/* a6xx_gmu_gx_is_on, plus the GDSC: before the GMU runs, a zero in the first register proves nothing */
++		uint32_t st = gpu_rd(gpu_gmu, 0x2c7e340u - GPU_GMU_PA), gx = gpu_rd(gpu_cc, 0x100cu);
++		if ((st & 0xc0u) || !(gx & GPU_GDSC_PWR_ON)) {
++			printf("CEPHEUS GPU: %#09x: el dominio GX esta apagado (pwr_clk_status = %08x, gx_gdsc = %08x)\n", a, st, gx);
++			return false;
++		}
++	}
++	if (n == G3_CMDDB) {
++		for (uint32_t o = 0; o < GPU_CMDDB_SIZE; o += 0x1000u) {
++			if (pmap_valid_page((ppnum_t)atop(GPU_CMDDB_PA + o))) {
++				printf("CEPHEUS GPU: %#09x: XNU usa esa RAM como suya: ya no contiene la cmd-db\n", a);
++				return false;
++			}
++		}
++	}
++	if (!gpu_g3[n].va) {
++		gpu_g3[n].va = ml_io_map(gpu_g3[n].pa, gpu_g3[n].size);
++	}
++	return gpu_g3[n].va != 0;
++}
++
+ /* The word at address a if it may be accessed that way, else NULL after saying why. */
+ static volatile uint32_t *
+ gpu_ptr(uint32_t a, bool write, bool rmw, uint32_t mask)
+@@ -803,6 +873,10 @@ gpu_ptr(uint32_t a, bool write, bool rmw, uint32_t mask)
+ 		printf("CEPHEUS GPU: %#09x: el GMU y la SMMU necesitan el dominio CX (ejecuta g g1 antes)\n", a);
+ 		return NULL;
+ 	}
++	if (w >= GPU_WIN_G3) {
++		int n = w - GPU_WIN_G3;
++		return gpu_g3_ok(n, a, write) ? (volatile uint32_t *)(gpu_g3[n].va + (a - gpu_g3[n].pa)) : NULL;
++	}
+ 	switch (w) {
+ 	case 1: {
+ 		uint32_t off = a - GPU_GCC_PA;
