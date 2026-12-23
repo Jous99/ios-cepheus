@@ -69,7 +69,18 @@ jobs:
 
       - name: Toolchain (Xcode 15 only)
         run: |
-          brew install jq gum bash cmake ninja || true
+          if [ "$(uname -m)" = x86_64 ]; then
+            # Homebrew has no new Intel binaries and would compile cmake and go from source.
+            # The image already has jq, cmake and ninja; only gum is missing.
+            G=gum_2.0.2_Darwin_x86_64
+            curl -fsSL -o "$RUNNER_TEMP/gum.tgz" "https://github.com/charmbracelet/gum/releases/download/v2.0.2/$G.tar.gz"
+            echo "5374966c7c7199ea879fcaa525ddc6d447a098d3d35496e430a9a1ef38d30485  $RUNNER_TEMP/gum.tgz" | shasum -a 256 -c -
+            tar -xzf "$RUNNER_TEMP/gum.tgz" -C "$RUNNER_TEMP"
+            sudo install -m 755 "$RUNNER_TEMP/$G/gum" /usr/local/bin/gum
+          else
+            brew install jq gum bash cmake ninja || true
+          fi
+          for t in jq gum cmake ninja; do command -v "$t"; done
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
           sw_vers
