@@ -1,0 +1,226 @@
+diff --git a/bsd/dev/cepheus_gpu.c b/bsd/dev/cepheus_gpu.c
+index 076ce84..2fc410e 100644
+--- a/bsd/dev/cepheus_gpu.c
++++ b/bsd/dev/cepheus_gpu.c
+@@ -23,8 +23,11 @@
+  * it off would hang every access to the gpucc.
+  * G3 (0119): r, w, wm and poll also reach the windows below, with their own rules (gpu_g3_ok):
+  *   PDC of the GPU            0xb290000 (config) and 0xb490000 (sequencer): read; write only what a6xx_gmu_rpmh_init writes
+- *   GPU core                  0x2c00000..0x2c3ffff: read only, and only while the GX domain is powered (else the bus hangs)
++ *   GPU core                  0x2c00000..0x2c3ffff: only while the GX domain is powered (else the bus hangs); write only the
++ *                             registers of gpu_core_wr_ok (G4, 0120)
+  *   cmd-db pointer, cmd-db    0xc3f000c (address, size) and RAM 0x85f20000..0x85f3ffff: read only
++ * G4 (0120):
++ *   g zap OFF                 load the zap shader of the phone, already copied to the g ram buffer at OFF, through TrustZone
+  * Windows: GCC 0x100000..0x1fffff always; gpucc 0x2c90000..0x2c98fff only while gcc_gpu_cfg_ahb_clk is running (reading
+  * it with that clock off would hang the bus); the GMU 0x2c6a000..0x2c8ffff only once G1 has left it readable. Offsets and bits come from the Linux
+  * drivers/clk/qcom/gcc-sm8150.c and gpucc-sm8150.c; the base of the gpucc is the one of cepheus.dts.
+@@ -823,11 +826,38 @@ gpu_pdc_wr_ok(int n, uint32_t off)
+ 	       (off >= 0x5758u && off <= 0x578cu));                     /* TCS3: the same */
+ }
+ 
++/*
++ * GPU registers that may be written, as word offsets: those that hw_init and a6xx_flush of Linux write for the A640 to start the
++ * CP. RBBM_SECVID_TRUST_CNTL (0xf400) is left out on purpose: before the zap shader runs, writing it is a security violation.
++ */
++static bool
++gpu_core_wr_ok(uint32_t off)
++{
++	static const struct { uint16_t first, last; } ok[] = {
++		{ 0x0011, 0x0011 }, { 0x0016, 0x0016 }, { 0x001f, 0x001f },     /* RBBM: GBIF QoS, GBIF halt, hang detection */
++		{ 0x0037, 0x0038 },                                             /* RBBM_INT_CLEAR_CMD, RBBM_INT_0_MASK */
++		{ 0x0800, 0x0802 }, { 0x0807, 0x0808 }, { 0x0830, 0x0831 },     /* CP_RB_BASE, _CNTL, _WPTR, CP_SQE_CNTL, _INSTR_BASE */
++		{ 0x0842, 0x0842 }, { 0x08c1, 0x08c3 }, { 0x098d, 0x098d },     /* CP: address mode, ROQ and pool sizes, AHB */
++		{ 0x0c01, 0x0c01 }, { 0x0e00, 0x0e00 }, { 0x0e05, 0x0e0e }, { 0x0e17, 0x0e19 },         /* VSC, UCHE */
++		{ 0x3c03, 0x3c06 }, { 0x3c45, 0x3c45 },                         /* GBIF_QSB_SIDE0..3, GBIF_HALT */
++		{ 0x8601, 0x8601 }, { 0x8e05, 0x8e05 }, { 0x9601, 0x9601 }, { 0x9e00, 0x9e01 },         /* GRAS, RB, VPC, PC */
++		{ 0xa601, 0xa601 }, { 0xae01, 0xae01 }, { 0xb601, 0xb601 }, { 0xbe05, 0xbe05 },         /* VFD, SP, TPL1, HLSQ */
++		{ 0xf800, 0xf803 }, { 0xf810, 0xf810 },                         /* RBBM_SECVID_TSB: no trusted range */
++	};
++	for (unsigned i = 0; i < sizeof(ok) / sizeof(ok[0]); ++i) {
++		if (off / 4 >= ok[i].first && off / 4 <= ok[i].last) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ /* May word a of gpu_g3[n] be accessed now? Maps the window the first time. */
+ static bool
+ gpu_g3_ok(int n, uint32_t a, bool write)
+ {
+-	if (write && !gpu_pdc_wr_ok(n, a - gpu_g3[n].pa)) {
++	uint32_t off = a - gpu_g3[n].pa;
++	if (write && !(n == G3_CORE ? gpu_core_wr_ok(off) : gpu_pdc_wr_ok(n, off))) {
+ 		printf("CEPHEUS GPU: %#09x: esa direccion es de solo lectura\n", a);
+ 		return false;
+ 	}
+@@ -1209,6 +1239,138 @@ gpu_cmd_scm(const char *args)
+ 	printf("CEPHEUS GPU: scm probe | scm avail SVC CMD [C [F]] | scm pas N [C [F]]\n");
+ }
+ 
++/*
++ * G4: the zap shader. Same calls and same order as qcom_mdt_load() and adreno_zap_shader_load() of Linux: init_image with the
++ * metadata (ELF headers + hash segment), mem_setup with the memory the phone reserves for it, copy of the only loadable segment,
++ * auth_and_reset. TrustZone checks the signature. Only for the GPU (PAS 13) and only for a file with the layout below, the one of
++ * the a640_zap of the Mi 9; the file itself comes from the PC (gpu-lab.py checks its sha256) and is not part of the kernel.
++ */
++#define GPU_ZAP_PA      0x98f15000u         /* pil_gpu_region of the phone, no-map */
++#define GPU_ZAP_SIZE    0x00002000u
++#define GPU_ZAP_PAS     13u
++#define GPU_ZAP_META    0x4000u             /* the metadata goes after the file, in pages of its own */
++#define GPU_ZAP_HDR     0x94u
++#define GPU_ZAP_HASH    0x1a38u
++#define GPU_ZAP_CODE    0x7b0u
++#define GPU_ZAP_TOTAL   0x6000u             /* bytes of the buffer that g zap uses from OFF */
++
++static const uint32_t gpu_zap_phdr[3][8] = {        /* type, offset, vaddr, paddr, filesz, memsz, flags, align */
++	{ 0, 0, 0, 0, GPU_ZAP_HDR, 0, 0x07000000u, 0 },
++	{ 0, 0x1000, 0x6000, 0x6000, GPU_ZAP_HASH, 0x2000, 0x02200000u, 0x1000 },
++	{ 1, 0x3000, 0x5000, 0x5000, GPU_ZAP_CODE, GPU_ZAP_CODE, 0x08000007u, 0x100000 },
++};
++
++static void
++gpu_smc_resumable(uint64_t r[7])
++{
++	register uint64_t x0 __asm__("x0") = r[0];
++	register uint64_t x1 __asm__("x1") = r[1];
++	register uint64_t x2 __asm__("x2") = r[2];
++	register uint64_t x3 __asm__("x3") = r[3];
++	register uint64_t x4 __asm__("x4") = r[4];
++	register uint64_t x5 __asm__("x5") = r[5];
++	register uint64_t x6 __asm__("x6") = r[6];
++	__asm__ volatile ("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6)
++	    :
++	    : "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	r[0] = x0;
++	r[1] = x1;
++	r[6] = x6;
++}
++
++/* One PAS call for the GPU, with the retries of __scm_smc_do(): interrupted calls are resumed, busy ones repeated. */
++static bool
++gpu_zap_call(const char *what, uint32_t cmd, uint64_t arginfo, uint64_t a1, uint64_t a2)
++{
++	const uint64_t fn = (1ull << 30) | ((uint64_t)GPU_SCM_OWNER_SIP << 24) | (GPU_SCM_SVC_PIL << 8) | cmd;
++	uint64_t r[7];
++	unsigned resumed = 0;
++	for (unsigned busy = 0;; ++busy) {
++		uint64_t x0 = fn, session = 0;
++		do {
++			r[0] = x0;
++			r[1] = arginfo;
++			r[2] = GPU_ZAP_PAS;
++			r[3] = a1;
++			r[4] = a2;
++			r[5] = 0;
++			r[6] = session;
++			gpu_smc_resumable(r);
++			x0 = 1;
++			session = r[6];
++		} while (r[0] == 1 && ++resumed < 1000000u);
++		if ((int64_t)r[0] != -12 || busy >= 20) {
++			break;
++		}
++		delay(30000);
++	}
++	bool ok = r[0] == 0 && r[1] == 0;
++	printf("CEPHEUS GPU: zap %s: a0=%#llx a1=%#llx (reanudada %u veces) -> %s\n", what, (unsigned long long)r[0], (unsigned long long)r[1],
++	    resumed, ok ? "ok" : "RECHAZADO");
++	return ok;
++}
++
++static void
++gpu_cmd_zap(const char *args)
++{
++	static vm_offset_t region;
++	static bool sent;
++	uint32_t off;
++	if (gpu_words(args, &off, 1) != 1 || !gpu_ram_va || (off & 0xfffu) || off > gpu_ram_size || gpu_ram_size - off < GPU_ZAP_TOTAL) {
++		printf("CEPHEUS GPU: uso: g zap OFF  (hex, multiplo de 0x1000, con %#x bytes libres dentro del buffer de g ram)\n", GPU_ZAP_TOTAL);
++		return;
++	}
++	if (sent) {
++		printf("CEPHEUS GPU: zap: ya se entrego en este arranque; esa RAM puede estar protegida y no se vuelve a tocar\n");
++		return;
++	}
++	const uint8_t *file = (const uint8_t *)(gpu_ram_va + off);
++	const uint32_t *w = (const uint32_t *)(const void *)file;
++	if (w[0] != 0x464c457fu || w[7] != 0x34 || (w[11] & 0xffffu) != 3 || memcmp(w + 13, gpu_zap_phdr, sizeof(gpu_zap_phdr)) != 0) {
++		printf("CEPHEUS GPU: zap: el buffer no contiene el a640_zap de este movil\n");
++		return;
++	}
++	if (!gpu_g3_ok(G3_CORE, GPU_CORE_PA, false)) {
++		return;                                 /* TrustZone touches the GPU: it must be on */
++	}
++	for (uint32_t o = 0; o < GPU_ZAP_SIZE; o += 0x1000u) {
++		if (pmap_valid_page((ppnum_t)atop(GPU_ZAP_PA + o))) {
++			printf("CEPHEUS GPU: zap: XNU usa como suya la RAM %#x: no se toca\n", GPU_ZAP_PA + o);
++			return;
++		}
++	}
++	if (!region && !(region = ml_io_map(GPU_ZAP_PA, GPU_ZAP_SIZE))) {
++		printf("CEPHEUS GPU: zap: no se pudo mapear su region\n");
++		return;
++	}
++	/* TrustZone takes the metadata pages away during init_image: they hold nothing else and no dirty cache line is left. */
++	uint8_t *meta = (uint8_t *)(gpu_ram_va + off + GPU_ZAP_META);
++	memcpy(meta, file, GPU_ZAP_HDR);
++	memcpy(meta + GPU_ZAP_HDR, file + 0x1000, GPU_ZAP_HASH);
++	flush_dcache64((addr64_t)(gpu_ram_pa + off + GPU_ZAP_META), GPU_ZAP_TOTAL - GPU_ZAP_META, TRUE);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	if (!gpu_zap_call("init_image", 1, 0x82, gpu_ram_pa + off + GPU_ZAP_META, 0) ||         /* 2 arguments: value, buffer */
++	    !gpu_zap_call("mem_setup", 2, 3, GPU_ZAP_PA, 0x1000)) {
++		return;
++	}
++	volatile uint32_t *dst = (volatile uint32_t *)region;   /* device memory: whole words only */
++	for (uint32_t i = 0; i < GPU_ZAP_CODE / 4; ++i) {
++		dst[i] = w[0x3000 / 4 + i];
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (uint32_t i = 0; i < GPU_ZAP_CODE / 4; ++i) {
++		if (dst[i] != w[0x3000 / 4 + i]) {
++			printf("CEPHEUS GPU: zap: su region no guarda lo escrito (palabra %u): no se sigue\n", i);
++			return;
++		}
++	}
++	sent = true;
++	if (gpu_zap_call("auth_and_reset", 5, 1, 0, 0)) {
++		printf("CEPHEUS GPU: zap: CARGADO, TrustZone lo ha aceptado\n");
++	}
++}
++
+ void
+ cepheus_gpu_console(const char *line)
+ {
+@@ -1241,12 +1403,14 @@ cepheus_gpu_console(const char *line)
+ 		gpu_cmd_rw(gpu_cmd(line, "rw"));
+ 	} else if (gpu_cmd(line, "el")) {
+ 		gpu_cmd_el();
++	} else if (gpu_cmd(line, "zap")) {
++		gpu_cmd_zap(gpu_cmd(line, "zap"));
+ 	} else if (gpu_cmd(line, "scm")) {
+ 		gpu_cmd_scm(gpu_cmd(line, "scm"));
+ 	} else if (line[0] == 'r' && (line[1] == 0 || line[1] == ' ')) {
+ 		gpu_read(line + 1);
+ 	} else {
+-		printf("CEPHEUS GPU: comandos: survey | g1 | smmu [map|cb N|wtest|gtest] | r | w | wq | wm | poll | ram | rr | rw | el | scm\n");
++		printf("CEPHEUS GPU: comandos: survey | g1 | smmu [map|cb N|wtest|gtest] | r | w | wq | wm | poll | ram | rr | rw | el | scm | zap\n");
+ 	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_CEPHEUS */
+diff --git a/bsd/dev/cepheus_usb.c b/bsd/dev/cepheus_usb.c
+index 0eb9987..b0f62d4 100644
+--- a/bsd/dev/cepheus_usb.c
++++ b/bsd/dev/cepheus_usb.c
+@@ -1061,6 +1061,9 @@ cepheus_usb_gadget_start(vm_offset_t dwc)
+ 	}
+ 	int udpin = 1;
+ 	PE_parse_boot_argn("cepheusudpinput", &udpin, sizeof(udpin));
++	if (udpin) {
++		cepheus_gpu_console("ram 400");         /* 1 MiB in a row for the GPU: once iOS runs there is none left */
++	}
+ 	if (udpin && ud.ifp != NULL && kernel_thread_start(ud_input_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
