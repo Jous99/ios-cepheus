@@ -14,6 +14,11 @@ name: build-xnu-8796
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: Mac that builds it
+        type: choice
+        options: [macos-15, self-hosted]
+        default: macos-15
       kernel_config:
         description: RELEASE / DEVELOPMENT / DEBUG
         default: DEVELOPMENT
@@ -39,7 +44,8 @@ env:
 
 jobs:
   build:
-    runs-on: macos-15
+    # push: GitHub's Mac; the self-hosted one only when picked by hand
+    runs-on: ${{ fromJSON(inputs.runner == 'self-hosted' && '["self-hosted","macOS","X64"]' || '["macos-15"]') }}
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
@@ -71,6 +77,7 @@ jobs:
           ls -d /Applications/Xcode*.app
           XC=$(ls -d /Applications/Xcode_15*.app | sort -V | head -1)
           if [ -z "$XC" ]; then XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1); fi
+          if [ -z "$XC" ]; then XC=/Applications/Xcode.app; fi
           echo "picked: $XC"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
