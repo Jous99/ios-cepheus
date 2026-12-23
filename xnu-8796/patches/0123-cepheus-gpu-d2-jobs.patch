@@ -1,0 +1,320 @@
+diff --git a/bsd/dev/cepheus_gpu.c b/bsd/dev/cepheus_gpu.c
+index e78e609..137fb85 100644
+--- a/bsd/dev/cepheus_gpu.c
++++ b/bsd/dev/cepheus_gpu.c
+@@ -40,6 +40,7 @@
+ #include <machine/machine_routines.h>
+ #include <arm/caches_internal.h>
+ #include <vm/pmap.h>
++#include <kern/sched_prim.h>
+ #include <vm/vm_kern.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+@@ -50,6 +51,7 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern boolean_t pmap_valid_page(ppnum_t pn);
+ void cepheus_gpu_console(const char *line);
+ void cepheus_gpu_tick(void);
++bool cepheus_gpu_irq(uint32_t intid);
+ 
+ #define GPU_GCC_PA      0x00100000u
+ #define GPU_GCC_SIZE    0x00100000u
+@@ -1917,6 +1919,8 @@ au_secure_and_test(const uint8_t *zap)
+ 	return v == 0xcafe0640u;
+ }
+ 
++static bool job_ready;
++
+ static void
+ gpu_cmd_auto(void)
+ {
+@@ -1931,9 +1935,244 @@ gpu_cmd_auto(void)
+ 	const uint8_t *fw = gpu_ram_size >= AU_END ? au_firmware() : NULL;
+ 	bool ok = fw && gpu_g1() && au_rpmh() && au_gmu(fw + AU_GMU_OFF) && au_gx() && au_cp(fw + AU_SQE_OFF) &&
+ 	    au_secure_and_test(fw + AU_ZAP_OFF);
++	job_ready = ok;
+ 	printf("CEPHEUS GPU: auto: === %s ===\n", ok ? "D1 SUPERADA: la GPU esta lista" : "NO SE HA ENCENDIDO: iOS sigue dibujando con la CPU");
+ }
+ 
++/*
++ * D2: one job after another, each with a fence in RAM, a time limit and (optional) the interrupt of the GPU, SPI 300.
++ * g gic           state of the three interrupts in the GIC, read only
++ * g run N [irq]   N jobs in a row, by polling or by sleeping until the interrupt
++ * g bad mem|op    a write to an address that is not mapped | an opcode that does not exist. After "op" the CP stays stopped: until
++ *                 the next boot nothing else is sent to the GPU (the reset is D3)
++ */
++#define GIC_PA          0x17a00000u
++#define GIC_GPU         (32 + 300)
++#define JOB_FENCE       (AU_DATA + 0x40)
++#define JOB_INTS        0x03d0e242u         /* A6XX_INT_MASK of Linux */
++#define JOB_ERRORS      0x03c002c2u         /* the same without the ones that a job may raise on purpose */
++#define JOB_RING        0x2000u             /* words */
++#define JOB_US          1000000u
++
++static vm_offset_t gic;
++static bool job_dead;
++static uint32_t job_seq;
++static volatile uint32_t job_irqs;
++static int job_event;
++
++static volatile uint32_t *
++gic_reg(uint32_t off)
++{
++	if (!gic) {
++		gic = ml_io_map(GIC_PA, 0x10000);
++	}
++	return (volatile uint32_t *)(gic + off);
++}
++
++static void
++gpu_cmd_gic(void)
++{
++	static const struct { const char *name; uint32_t id; } spi[] = { { "gpu", GIC_GPU }, { "hfi", 32 + 304 }, { "gmu", 32 + 305 } };
++	printf("CEPHEUS GPU: gic: ctlr %08x typer %08x\n", *gic_reg(0), *gic_reg(4));
++	for (unsigned i = 0; i < 3; ++i) {
++		uint32_t n = spi[i].id, w = n / 32 * 4, b = n % 32;
++		printf("CEPHEUS GPU: gic: %s %u: grupo %u activada %u pendiente %u en curso %u prioridad %02x cfg %u cpu %08x\n", spi[i].name, n,
++		    *gic_reg(0x80 + w) >> b & 1, *gic_reg(0x100 + w) >> b & 1, *gic_reg(0x200 + w) >> b & 1, *gic_reg(0x300 + w) >> b & 1,
++		    *gic_reg(0x400 + n / 4 * 4) >> (8 * (n % 4)) & 0xff, *gic_reg(0xc00 + n / 16 * 4) >> (2 * (n % 16)) & 3,
++		    *gic_reg(0x6000 + 8 * n));
++	}
++}
++
++/* Called by sleh_irq. It only turns the interrupt off in the GIC, so a level that nobody clears cannot freeze the phone. */
++bool
++cepheus_gpu_irq(uint32_t intid)
++{
++	if (intid != GIC_GPU || !gic) {
++		return false;
++	}
++	*gic_reg(0x180 + GIC_GPU / 32 * 4) = 1u << (GIC_GPU % 32);
++	for (unsigned i = 0; i < 1000 && *gic_reg(0) >> 31; ++i) {
++	}
++	job_irqs++;
++	thread_wakeup((event_t)&job_event);
++	return true;
++}
++
++static bool
++job_irq_setup(void)
++{
++	volatile uint32_t *prio = gic_reg(0x400 + GIC_GPU / 4 * 4), *cfg = gic_reg(0xc00 + GIC_GPU / 16 * 4);
++	const uint32_t s = 8 * (GIC_GPU % 4);
++	*gic_reg(0x180 + GIC_GPU / 32 * 4) = 1u << (GIC_GPU % 32);
++	*prio = (*prio & ~(0xffu << s)) | 0xa0u << s;
++	*(volatile uint64_t *)(gic + 0x6000 + 8 * GIC_GPU) = 0;             /* CPU 0 */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	/* TrustZone's interrupts read as priority 0 and ignore writes */
++	if ((*prio >> s & 0xffu) != 0xa0u || (*cfg >> (2 * (GIC_GPU % 16)) & 2u)) {
++		printf("CEPHEUS GPU: la interrupcion %u no es nuestra o no es de nivel: no se usa\n", (uint32_t)GIC_GPU);
++		return false;
++	}
++	return true;
++}
++
++static uint32_t
++job_reg(uint32_t w)
++{
++	volatile uint32_t *p = gpu_ptr(AU_CORE(w), false, false, 0);
++	return p ? *p : 0xffffffffu;
++}
++
++static bool
++job_wr(uint32_t a, uint32_t v)
++{
++	volatile uint32_t *p = gpu_ptr(a, true, false, 0xffffffffu);
++	if (p) {
++		*p = v;
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++	return p != NULL;
++}
++
++static bool
++job_done(void)
++{
++	au_flush(JOB_FENCE, 0x40);
++	return *(volatile uint32_t *)au_ram(JOB_FENCE) == job_seq;
++}
++
++/* Sends n words plus the fence and waits. The caller is the only one that uses the GPU (the console thread). */
++static bool
++job_run(const uint32_t *pkt, uint32_t n, bool irq)
++{
++	uint32_t at = job_reg(0x807), end, ints, fsr, seen = job_irqs;
++	const uint32_t fence[5] = {
++		0x70460004, 4u | (irq ? 1u << 31 : 0), AU_VA_DATA + (JOB_FENCE - AU_DATA), 0, ++job_seq,       /* CP_EVENT_WRITE, CACHE_FLUSH_TS */
++	};
++	if (at >= JOB_RING || n + 5 >= JOB_RING || !job_wr(AU_CORE(0x37), 0xffffffffu)) {
++		job_dead = true;
++		return false;
++	}
++	for (uint32_t i = 0; i < n + 5; ++i) {
++		au_ram(AU_RING)[(at + i) % JOB_RING] = i < n ? pkt[i] : fence[i - n];
++	}
++	end = (at + n + 5) % JOB_RING;
++	au_flush(AU_RING + 4 * at, 4 * ((end > at ? end : JOB_RING) - at));
++	if (end < at) {
++		au_flush(AU_RING, 4 * end + 4);
++	}
++	if (irq) {
++		*gic_reg(0x100 + GIC_GPU / 32 * 4) = 1u << (GIC_GPU % 32);
++	}
++	(void)job_wr(AU_CORE(0x807), end);
++	uint64_t limit, now;
++	clock_interval_to_deadline(JOB_US, NSEC_PER_USEC, &limit);
++	do {
++		if (irq) {                      /* sleep first, so that the test really depends on the interrupt */
++			assert_wait_timeout((event_t)&job_event, THREAD_UNINT, 10, NSEC_PER_MSEC);
++			if (job_irqs != seen) {
++				clear_wait(current_thread(), THREAD_AWAKENED);
++				delay(1);
++			} else {
++				thread_block(THREAD_CONTINUE_NULL);
++			}
++		} else {
++			delay(5);
++		}
++		if (job_done() || (job_reg(0x201) & JOB_ERRORS)) {
++			break;
++		}
++		now = mach_absolute_time();
++	} while (now < limit);
++	bool done = job_done();
++	ints = job_reg(0x201);
++	fsr = gpu_rd(gpu_smmu, 0x8058);
++	if (irq) {
++		*gic_reg(0x180 + GIC_GPU / 32 * 4) = 1u << (GIC_GPU % 32);
++	}
++	(void)job_wr(AU_CORE(0x37), ints);
++	if (done && !(ints & JOB_ERRORS) && !(fsr & 0xfffff9ffu)) {
++		return true;
++	}
++	printf("CEPHEUS GPU: orden %u: %s; int %08x cp_int %08x fallo_cp %08x estado %08x/%08x rptr %x wptr %x smmu %08x en %08x%08x\n", job_seq,
++	    done ? "ha acabado con errores" : "NO HA ACABADO", ints, job_reg(0x823), job_reg(0x821), job_reg(0x210), job_reg(0x213),
++	    job_reg(0x806), job_reg(0x807), fsr, gpu_rd(gpu_smmu, 0x8064), gpu_rd(gpu_smmu, 0x8060));
++	(void)job_wr(0x2ca8058, 0xffffffffu);
++	if (!done || (ints & JOB_ERRORS)) {
++		job_dead = true;
++		(void)job_wr(AU_CORE(0x38), 0);
++		printf("CEPHEUS GPU: la GPU no recibe mas ordenes hasta el proximo arranque; iOS sigue con la CPU\n");
++	}
++	return false;
++}
++
++static bool
++job_ok(void)
++{
++	if (!job_ready || job_dead) {
++		printf("CEPHEUS GPU: la GPU %s\n", job_dead ? "esta parada por un fallo anterior" : "no esta encendida (g auto antes)");
++		return false;
++	}
++	return true;
++}
++
++static void
++gpu_cmd_run(const char *args)
++{
++	uint32_t n = 0, i = 0;
++	while (*args == ' ') {
++		++args;
++	}
++	for (; *args >= '0' && *args <= '9' && n < 1000000; ++args) {
++		n = 10 * n + (uint32_t)(*args - '0');
++	}
++	const bool irq = gpu_cmd(args, " irq") != NULL;
++	if (n == 0 || n > 100000 || (*args && !irq)) {
++		printf("CEPHEUS GPU: uso: g run N [irq], N de 1 a 100000\n");
++		return;
++	}
++	if (!job_ok() || (irq && !job_irq_setup()) || !job_wr(AU_CORE(0x38), irq ? JOB_INTS : 0)) {
++		return;
++	}
++	uint64_t total = 0, worst = 0, ns;
++	const uint32_t before = job_irqs;
++	for (; i < n; ++i) {
++		const uint32_t pkt[4] = { 0x703d8003, AU_VA_DATA, 0, job_seq + 1 };         /* CP_MEM_WRITE */
++		uint64_t t = mach_absolute_time();
++		if (!job_run(pkt, 4, irq)) {
++			break;
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns);
++		total += ns;
++		worst = ns > worst ? ns : worst;
++		au_flush(AU_DATA, 0x40);
++		if (*(volatile uint32_t *)au_ram(AU_DATA) != job_seq) {
++			printf("CEPHEUS GPU: orden %u: el aviso ha llegado antes que el dato\n", job_seq);
++			break;
++		}
++	}
++	if (!job_dead) {
++		(void)job_wr(AU_CORE(0x38), 0);
++	}
++	printf("CEPHEUS GPU: run: %u de %u ordenes%s; media %llu ns, peor %llu ns, interrupciones %u\n", i, n, i < n ? ": PARADA" : irq && job_irqs - before != n ? ": acaban, pero faltan interrupciones" : ": SUPERADA",
++	    i ? total / i : 0, worst, job_irqs - before);
++}
++
++static void
++gpu_cmd_bad(const char *args)
++{
++	static const uint32_t mem[4] = { 0x703d8003, 0x20000000, 0, 0xbad };
++	static const uint32_t op[1] = { 0x707f0000 | 1u << 15 };          /* opcode 0x7f, no words */
++	const bool is_mem = gpu_cmd(args, " mem") != NULL;
++	if (!is_mem && !gpu_cmd(args, " op")) {
++		printf("CEPHEUS GPU: uso: g bad mem | g bad op\n");
++		return;
++	}
++	if (job_ok()) {
++		bool passed = job_run(is_mem ? mem : op, is_mem ? 4 : 1, false);
++		printf("CEPHEUS GPU: bad: %s\n", passed ? "la GPU no ha avisado del fallo" : "fallo detectado, el kernel sigue");
++	}
++}
++
+ void
+ cepheus_gpu_console(const char *line)
+ {
+@@ -1970,12 +2209,18 @@ cepheus_gpu_console(const char *line)
+ 		(void)gpu_cmd_zap(gpu_cmd(line, "zap"));
+ 	} else if (gpu_cmd(line, "auto")) {
+ 		gpu_cmd_auto();
++	} else if (gpu_cmd(line, "gic")) {
++		gpu_cmd_gic();
++	} else if (gpu_cmd(line, "run")) {
++		gpu_cmd_run(gpu_cmd(line, "run"));
++	} else if (gpu_cmd(line, "bad")) {
++		gpu_cmd_bad(gpu_cmd(line, "bad"));
+ 	} else if (gpu_cmd(line, "scm")) {
+ 		gpu_cmd_scm(gpu_cmd(line, "scm"));
+ 	} else if (line[0] == 'r' && (line[1] == 0 || line[1] == ' ')) {
+ 		gpu_read(line + 1);
+ 	} else {
+-		printf("CEPHEUS GPU: comandos: survey | g1 | smmu [map|cb N|wtest|gtest] | r | w | wq | wm | poll | ram | rr | rw | el | scm | zap | auto\n");
++		printf("CEPHEUS GPU: comandos: survey | g1 | smmu [map|cb N|wtest|gtest] | r | w | wq | wm | poll | ram | rr | rw | el | scm | zap | auto | gic | run N [irq] | bad mem/op\n");
+ 	}
+ }
+ 
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index d8471ba..09b672d 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1847,6 +1847,10 @@ handle_simd_trap(arm_saved_state_t *state, uint32_t esr)
+ 	__builtin_unreachable();
+ }
+ 
++#if defined(CEPHEUS)
++extern bool cepheus_gpu_irq(uint32_t intid);     /* bsd/dev/cepheus_gpu.c */
++#endif
++
+ void
+ sleh_irq(arm_saved_state_t *state)
+ {
+@@ -1882,7 +1886,9 @@ sleh_irq(arm_saved_state_t *state)
+ 		cpu_signal_handler();
+ 	} else {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+-		if (cdp->interrupt_handler) {
++		if (cepheus_gpu_irq(intid)) {
++			/* handled: the GPU driver has masked it */
++		} else if (cdp->interrupt_handler) {
+ 			cdp->interrupt_handler(cdp->interrupt_target,
+ 			    cdp->interrupt_refCon,
+ 			    cdp->interrupt_nub,

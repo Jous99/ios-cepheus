@@ -1,0 +1,75 @@
+diff --git a/iokit/Kernel/arm/NabuMetal.cpp b/iokit/Kernel/arm/NabuMetal.cpp
+new file mode 100644
+index 0000000..b10ba09
+--- /dev/null
++++ b/iokit/Kernel/arm/NabuMetal.cpp
+@@ -0,0 +1,41 @@
++/*
++ * M2: the service that Metal (iOS 16.7) looks for to find the GPU driver, IOServiceMatching("IOAcceleratorES").
++ *
++ * CoreAnimation asks for it 300 times, every 100 ms, before it gives up and draws with the CPU: backboardd loses 30 s in every
++ * boot (measured: 300 searches). The loop ends as soon as the service exists.
++ *
++ * boot-arg cepheusmetal: 0 (default) nothing; 1 the service alone: Metal finds no plugin and the CPU keeps drawing; 2 also the
++ * name of the plugin, which Metal loads from /System/Library/Extensions/<MetalPluginName>.bundle.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(CEPHEUS)
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
++
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++bool
++IOAcceleratorES::start(IOService *provider)
++{
++	uint32_t mode = 0;
++	PE_parse_boot_argn("cepheusmetal", &mode, sizeof(mode));
++	if (mode == 0 || !IOService::start(provider)) {
++		return false;
++	}
++	if (mode == 2) {
++		setProperty("MetalPluginName", "CepheusMetal");
++		setProperty("MetalPluginClassName", "CepheusMetalDevice");
++	}
++	registerService();
++	IOLog("CEPHEUS METAL: IOAcceleratorES published, plugin %s\n", mode == 2 ? "CepheusMetal" : "none");
++	return true;
++}
++#endif /* CEPHEUS */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index ba0aab4..b4c5506 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -70,6 +70,11 @@ const char * gIOKernelConfigTables =
+     "     'IOMatchCategory' = IOWatchdog;"
+     "   },"
+     "   {"
++    "     'IOClass'         = IOAcceleratorES;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOAcceleratorES;"
++    "   },"
++    "   {"
+     "     'IOClass'         = IOCoreSurfaceRoot;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = IOCoreSurfaceRoot;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index e327eb0..05bd559 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -15,6 +15,7 @@ iokit/Kernel/arm/NabuKeyStore.cpp                               optional iokitcp
+ iokit/Kernel/arm/NabuWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/NabuSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/NabuFramebuffer.cpp                            optional iokitcpp
++iokit/Kernel/arm/NabuMetal.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/NabuBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/NabuHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
