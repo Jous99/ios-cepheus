@@ -153,10 +153,10 @@ index bd39c7d..9e6c40a 100644
  
 diff --git a/bsd/dev/cepheus_gpu_vm.c b/bsd/dev/cepheus_gpu_vm.c
 new file mode 100644
-index 0000000..0b76379
+index 0000000..26fa745
 --- /dev/null
 +++ b/bsd/dev/cepheus_gpu_vm.c
-@@ -0,0 +1,327 @@
+@@ -0,0 +1,330 @@
 +/*
 + * D4: one GPU address space per process (see cepheus_gpu_vm.h).
 + *
@@ -177,6 +177,9 @@ index 0000000..0b76379
 +#include <vm/pmap.h>
 +#include <vm/vm_kern.h>
 +#include <dev/cepheus_gpu_vm.h>
++
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern boolean_t pmap_valid_page(ppnum_t pn);
 +
 +#define VM_START        (4ull << 30)
 +#define VM_END          (512ull << 30)
