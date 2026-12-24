@@ -1,0 +1,513 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index ce7605c..c5cc792 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -114,6 +114,7 @@ bsd/dev/cepheus_usb.c			standard
+ bsd/dev/cepheus_touchprobe.c			standard
+ bsd/dev/cepheus_ts.c			standard
+ bsd/dev/cepheus_gpu.c			standard
++bsd/dev/cepheus_gpu_vm.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/cepheus_gpu.c b/bsd/dev/cepheus_gpu.c
+index bd39c7d..9e6c40a 100644
+--- a/bsd/dev/cepheus_gpu.c
++++ b/bsd/dev/cepheus_gpu.c
+@@ -45,6 +45,7 @@
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include <libkern/crypto/sha2.h>
++#include <dev/cepheus_gpu_vm.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -2006,6 +2007,7 @@ gpu_cmd_auto(void)
+ 
+ static vm_offset_t gic;
+ static bool job_dead;
++static uint32_t job_fsr;                        /* of the last job: not 0 if it touched memory that is not mapped */
+ static uint32_t job_seq;
+ static volatile uint32_t job_irqs;
+ static int job_event;
+@@ -2090,6 +2092,16 @@ job_done(void)
+ 	return *(volatile uint32_t *)au_ram(JOB_FENCE) == job_seq;
+ }
+ 
++/* Which table the GPU works with: root | ASID << 48. Only with the GPU idle, or stopped by job_reset(). */
++static bool
++gpu_table(uint64_t ttbr0)
++{
++	volatile uint64_t *p = (volatile uint64_t *)(gpu_smmu + 0x8020);        /* in one write: never half of each */
++	*p = ttbr0;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	return *p == ttbr0;
++}
++
+ static bool
+ job_reset(void)
+ {
+@@ -2108,6 +2120,7 @@ job_reset(void)
+ 		return false;
+ 	}
+ 	delay(100);
++	gpu_table(gpu_ram_pa + AU_GL1);         /* the job may have been a process's */
+ 	return AU_RUN("reinicio: GPU de vuelta", up) && au_cp_start() && au_secure_and_write();
+ }
+ 
+@@ -2158,6 +2171,7 @@ job_run(const uint32_t *pkt, uint32_t n, bool irq)
+ 	cp |= job_reg(0x823);
+ 	ints = job_reg(0x201);
+ 	fsr = gpu_rd(gpu_smmu, 0x8058);
++	job_fsr = fsr & 0xfffff9ffu;
+ 	if (irq) {
+ 		*gic_reg(0x180 + GIC_GPU / 32 * 4) = 1u << (GIC_GPU % 32);
+ 	}
+@@ -2187,6 +2201,66 @@ job_ok(void)
+ 	return true;
+ }
+ 
++uint64_t
++cepheus_gpu_kernel_entry(void)
++{
++	return job_ok() ? (gpu_ram_pa + AU_GL2) | 3 : 0;
++}
++
++bool
++cepheus_gpu_forget(uint32_t asid)
++{
++	*(volatile uint32_t *)(gpu_smmu + 0x8610) = asid;               /* TLBIASID, TLBSYNC, TLBSTATUS of bank 0 */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(gpu_smmu + 0x87f0) = 0;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (unsigned t = 0; t < 1000; ++t) {
++		if (!(gpu_rd(gpu_smmu, 0x87f4) & 1)) {
++			return true;
++		}
++		delay(10);
++	}
++	printf("CEPHEUS GPU: la SMMU no confirma que ha olvidado la memoria %u\n", asid);
++	return false;
++}
++
++/* The fence alone is not enough to change tables: a process can write it. The GPU itself has to say that it is idle. */
++static bool
++job_idle(void)
++{
++	for (unsigned t = 0; t < 1000; ++t) {
++		if (job_reg(0x806) == job_reg(0x807) && !(job_reg(0x210) & 0xfffffffeu)) {
++			return true;
++		}
++		delay(10);
++	}
++	return false;
++}
++
++enum gpu_job_result
++cepheus_gpu_job(uint64_t root, uint32_t asid, const uint32_t *pkt, uint32_t n)
++{
++	uint32_t ring[32] = { 0x70460001, 49, 0x70268000 };             /* CACHE_INVALIDATE, then CP_WAIT_FOR_IDLE: nothing left of others */
++	if (!job_ok() || n > 29 || !job_idle() || !gpu_table(root | (uint64_t)asid << 48)) {
++		return GPU_JOB_LOST;
++	}
++	memcpy(ring + 3, pkt, 4 * n);
++	const bool good = job_run(ring, n + 3, false);
++	if (!good && (job_dead || !job_fsr)) {
++		return GPU_JOB_LOST;                                    /* job_reset() has put the kernel's table back */
++	}
++	if (!job_idle()) {
++		printf("CEPHEUS GPU: orden %u: el aviso ha llegado, pero la GPU sigue trabajando\n", job_seq);
++		job_dead = !job_reset();
++		return GPU_JOB_LOST;
++	}
++	if (!gpu_table(gpu_ram_pa + AU_GL1)) {
++		job_dead = true;
++		return GPU_JOB_LOST;
++	}
++	return good ? GPU_JOB_OK : GPU_JOB_FAULT;
++}
++
+ static void
+ gpu_cmd_run(const char *args)
+ {
+@@ -2298,6 +2372,11 @@ cepheus_gpu_console(const char *line)
+ 			job_dead = !job_reset();
+ 			printf("CEPHEUS GPU: %s\n", job_dead ? "reinicio FALLIDO: la GPU queda parada hasta el proximo arranque" : "=== GPU RECUPERADA ===");
+ 		}
++	} else if (gpu_cmd(line, "vm")) {
++		uint32_t n = 0;
++		if (gpu_words(gpu_cmd(line, "vm"), &n, 1) >= 0 && n <= 0x10000 && job_ok()) {
++			cepheus_gpu_vm_test(n);
++		}
+ 	} else if (gpu_cmd(line, "bad")) {
+ 		gpu_cmd_bad(gpu_cmd(line, "bad"));
+ 	} else if (gpu_cmd(line, "scm")) {
+@@ -2305,7 +2384,7 @@ cepheus_gpu_console(const char *line)
+ 	} else if (line[0] == 'r' && (line[1] == 0 || line[1] == ' ')) {
+ 		gpu_read(line + 1);
+ 	} else {
+-		printf("CEPHEUS GPU: comandos: survey | g1 | smmu [map|cb N|wtest|gtest] | r | w | wq | wm | poll | ram | rr | rw | el | scm | zap | auto | gic | run N [irq] | reset | bad mem/op/reg/hang\n");
++		printf("CEPHEUS GPU: comandos: survey | g1 | smmu [map|cb N|wtest|gtest] | r | w | wq | wm | poll | ram | rr | rw | el | scm | zap | auto | gic | run N [irq] | reset | vm [N] | bad mem/op/reg/hang\n");
+ 	}
+ }
+ 
+diff --git a/bsd/dev/cepheus_gpu_vm.c b/bsd/dev/cepheus_gpu_vm.c
+new file mode 100644
+index 0000000..0b76379
+--- /dev/null
++++ b/bsd/dev/cepheus_gpu_vm.c
+@@ -0,0 +1,327 @@
++/*
++ * D4: one GPU address space per process (see cepheus_gpu_vm.h).
++ *
++ * A table has 4 KiB pages, 39 bits and three levels, like the kernel's one that D1 set up. Entry 0 of L1 (the first GiB) is the kernel's in
++ * every table, because the GPU reads its firmware and its ring through whatever table is on. A process only gets addresses from 4 GiB up.
++ *
++ * The rule that protects the RAM of the phone: a page may only be released after gpu_vm_unmap() or gpu_vm_destroy() has said true, that is,
++ * once the SMMU has confirmed that it no longer remembers it. If it does not confirm, the pages stay taken for good.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_CEPHEUS)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <mach/mach_time.h>
++#include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <dev/cepheus_gpu_vm.h>
++
++#define VM_START        (4ull << 30)
++#define VM_END          (512ull << 30)
++#define VM_TABLE        4096u
++#define VM_CHUNKS       64u             /* shortcut: 64 x 16 KiB of tables, 500 MiB of buffers per process; grow it with D5 */
++#define VM_ASIDS        64u             /* shortcut: 63 processes at a time */
++#define PTE_NEXT        3ull            /* valid, and a table or a page */
++#define PTE_PAGE        0xf43ull        /* measured in D1: accessed, not global, inner shareable, unprivileged, uncached */
++#define PTE_RO          0x80ull
++#define PTE_PA          0x0000fffffffff000ull
++
++struct gpu_vm {
++	uint64_t *l1;
++	uint64_t root;
++	uint32_t asid, used, mapped;            /* used: tables taken from the chunks; mapped: 4 KiB pages */
++	bool stuck;                             /* the SMMU did not confirm: nothing of this space is ever released */
++	vm_offset_t chunk[VM_CHUNKS];
++};
++
++static uint64_t vm_asids = 1;                   /* bit n: ASID n is taken; 0 is the kernel's */
++static int32_t vm_live;                         /* 16 KiB pages that this file has allocated */
++
++static vm_offset_t
++vm_page_new(uint64_t *pa)
++{
++	vm_offset_t va = 0;
++	if (kmem_alloc(kernel_map, &va, PAGE_SIZE, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return 0;
++	}
++	*pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)va));
++	flush_dcache64((addr64_t)*pa, (unsigned)PAGE_SIZE, TRUE);
++	++vm_live;
++	return va;
++}
++
++static void
++vm_page_drop(vm_offset_t va)
++{
++	flush_dcache64((addr64_t)ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)va)), (unsigned)PAGE_SIZE, TRUE);
++	kmem_free(kernel_map, va, PAGE_SIZE);
++	--vm_live;
++}
++
++/* A zeroed 4 KiB table */
++static uint64_t *
++vm_table_new(struct gpu_vm *vm, uint64_t *pa)
++{
++	const uint32_t per = (uint32_t)PAGE_SIZE / VM_TABLE, c = vm->used / per, at = vm->used % per * VM_TABLE;
++	if (c >= VM_CHUNKS) {
++		return NULL;
++	}
++	if (at == 0 && !(vm->chunk[c] = vm_page_new(pa))) {
++		return NULL;
++	}
++	++vm->used;
++	*pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)vm->chunk[c])) + at;
++	return (uint64_t *)(vm->chunk[c] + at);
++}
++
++static void
++vm_set(uint64_t *entry, uint64_t v)
++{
++	*(volatile uint64_t *)entry = v;
++	flush_dcache64((addr64_t)(ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)(vm_offset_t)entry)) + ((vm_offset_t)entry & PAGE_MASK)), 8, TRUE);
++}
++
++/* The L3 entry of va; with make, the tables on the way are created */
++static uint64_t *
++vm_entry(struct gpu_vm *vm, uint64_t va, bool make)
++{
++	uint64_t *t = vm->l1;
++	for (unsigned shift = 30; shift > 12; shift -= 9) {
++		uint64_t *e = &t[va >> shift & 511], pa;
++		if (!(*e & 1)) {
++			uint64_t *next = make ? vm_table_new(vm, &pa) : NULL;
++			if (!next) {
++				return NULL;
++			}
++			vm_set(e, pa | PTE_NEXT);
++		}
++		/* back from the physical address to one of our chunks */
++		pa = *e & PTE_PA;
++		t = NULL;
++		for (uint32_t c = 0; c < VM_CHUNKS && vm->chunk[c]; ++c) {
++			if (ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)vm->chunk[c])) == (pa & ~(uint64_t)PAGE_MASK)) {
++				t = (uint64_t *)(vm->chunk[c] + (vm_offset_t)(pa & PAGE_MASK));
++				break;
++			}
++		}
++		if (!t) {
++			return NULL;
++		}
++	}
++	return &t[va >> 12 & 511];
++}
++
++static bool
++vm_range_ok(uint64_t va, uint32_t pages)
++{
++	return !(va & PAGE_MASK) && pages && va >= VM_START && va < VM_END && pages <= (VM_END - va) / PAGE_SIZE;
++}
++
++bool gpu_vm_create(struct gpu_vm *vm);
++bool gpu_vm_map(struct gpu_vm *vm, uint64_t va, const ppnum_t *pn, uint32_t pages, bool readonly);
++bool gpu_vm_unmap(struct gpu_vm *vm, uint64_t va, uint32_t pages);
++bool gpu_vm_destroy(struct gpu_vm *vm);
++
++bool
++gpu_vm_create(struct gpu_vm *vm)
++{
++	const uint64_t kernel = cepheus_gpu_kernel_entry();
++	bzero(vm, sizeof(*vm));
++	while (vm->asid < VM_ASIDS && (vm_asids >> vm->asid & 1)) {
++		++vm->asid;
++	}
++	if (!kernel || vm->asid == VM_ASIDS || !(vm->l1 = vm_table_new(vm, &vm->root))) {
++		return false;
++	}
++	vm_asids |= 1ull << vm->asid;
++	vm_set(vm->l1, kernel);
++	return true;
++}
++
++/* The caller keeps the pages (pn: 16 KiB pages of ordinary RAM) alive until gpu_vm_unmap says true. All or nothing. */
++bool
++gpu_vm_map(struct gpu_vm *vm, uint64_t va, const ppnum_t *pn, uint32_t pages, bool readonly)
++{
++	const uint32_t per = (uint32_t)PAGE_SIZE / VM_TABLE;
++	if (vm->stuck || !vm_range_ok(va, pages)) {
++		return false;
++	}
++	for (uint32_t i = 0; i < pages * per; ++i) {            /* check everything before the first change */
++		const uint64_t *e = vm_entry(vm, va + (uint64_t)i * VM_TABLE, true);
++		if (!e || *e || !pmap_valid_page(pn[i / per])) {        /* no room, taken, or memory that is not XNU's (TrustZone, firmware) */
++			return false;
++		}
++	}
++	for (uint32_t i = 0; i < pages * per; ++i) {
++		vm_set(vm_entry(vm, va + (uint64_t)i * VM_TABLE, false), (ptoa_64(pn[i / per]) + i % per * VM_TABLE) | PTE_PAGE | (readonly ? PTE_RO : 0));
++	}
++	vm->mapped += pages * per;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	return true;
++}
++
++/* false: the pages must not be released */
++bool
++gpu_vm_unmap(struct gpu_vm *vm, uint64_t va, uint32_t pages)
++{
++	const uint32_t n = pages * ((uint32_t)PAGE_SIZE / VM_TABLE);
++	if (vm->stuck || !vm_range_ok(va, pages)) {
++		return false;
++	}
++	for (uint32_t i = 0; i < n; ++i) {
++		const uint64_t *e = vm_entry(vm, va + (uint64_t)i * VM_TABLE, false);
++		if (!e || !*e) {
++			return false;
++		}
++	}
++	for (uint32_t i = 0; i < n; ++i) {
++		vm_set(vm_entry(vm, va + (uint64_t)i * VM_TABLE, false), 0);
++	}
++	vm->mapped -= n;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	vm->stuck = !cepheus_gpu_forget(vm->asid);
++	return !vm->stuck;
++}
++
++/* Everything must be unmapped before. false: the tables and the number of the space stay taken. */
++bool
++gpu_vm_destroy(struct gpu_vm *vm)
++{
++	if (vm->stuck || vm->mapped || !cepheus_gpu_forget(vm->asid)) {
++		vm->stuck = true;
++		return false;
++	}
++	for (uint32_t c = 0; c < VM_CHUNKS && vm->chunk[c]; ++c) {
++		vm_page_drop(vm->chunk[c]);
++	}
++	vm_asids &= ~(1ull << vm->asid);
++	bzero(vm, sizeof(*vm));
++	return true;
++}
++
++/*
++ * g vm [N]: the test of D4. Two spaces, A and B, and three pages: X and Y at the same address of A and B, and Z only in B. The GPU works
++ * for each one and tries to get out of it.
++ */
++#define TEST_VA         VM_START
++#define TEST_VA2        (VM_START + (40ull << 20))      /* another L3 table */
++
++struct test_page {
++	vm_offset_t va;
++	uint64_t pa;
++	ppnum_t pn;
++};
++
++static struct gpu_vm test_a, test_b;                    /* too big for the stack */
++
++static bool
++test_new(struct test_page *p)
++{
++	p->va = vm_page_new(&p->pa);
++	p->pn = (ppnum_t)atop(p->pa);
++	return p->va != 0;
++}
++
++static uint32_t
++test_get(const struct test_page *p, uint32_t word)
++{
++	flush_dcache64((addr64_t)p->pa, (unsigned)PAGE_SIZE, TRUE);
++	return ((volatile uint32_t *)p->va)[word];
++}
++
++static void
++test_put(const struct test_page *p, uint32_t word, uint32_t v)
++{
++	((volatile uint32_t *)p->va)[word] = v;
++	flush_dcache64((addr64_t)p->pa, (unsigned)PAGE_SIZE, TRUE);
++}
++
++static enum gpu_job_result
++test_write(struct gpu_vm *vm, uint64_t va, uint32_t v)
++{
++	const uint32_t pkt[4] = { 0x703d8003, (uint32_t)va, (uint32_t)(va >> 32), v };                                  /* CP_MEM_WRITE */
++	return cepheus_gpu_job(vm->root, vm->asid, pkt, 4);
++}
++
++static enum gpu_job_result
++test_copy(struct gpu_vm *vm, uint64_t to, uint64_t from)
++{
++	const uint32_t pkt[6] = {                                                                                       /* CP_MEM_TO_MEM */
++		0x70738005, 0, (uint32_t)to, (uint32_t)(to >> 32), (uint32_t)from, (uint32_t)(from >> 32),
++	};
++	return cepheus_gpu_job(vm->root, vm->asid, pkt, 6);
++}
++
++static bool
++test_say(const char *what, bool ok)
++{
++	printf("CEPHEUS GPU: vm: %s: %s\n", what, ok ? "ok" : "FALLO");
++	return ok;
++}
++
++static bool
++test_walls(struct test_page *x, struct test_page *y, struct test_page *z)
++{
++	struct gpu_vm *a = &test_a, *b = &test_b;
++	static const ppnum_t not_ram = (ppnum_t)atop(0x98f15000u);      /* where the zap lives: TrustZone's */
++	if (!test_say("dos memorias separadas", gpu_vm_create(a) && gpu_vm_create(b) && gpu_vm_map(a, TEST_VA, &x->pn, 1, false) &&
++	    gpu_vm_map(b, TEST_VA, &y->pn, 1, false) && gpu_vm_map(b, TEST_VA2, &z->pn, 1, false)) ||
++	    !test_say("el kernel rechaza direcciones y paginas prohibidas", !gpu_vm_map(a, 0x10000000, &z->pn, 1, false) &&
++	    !gpu_vm_map(a, VM_END, &z->pn, 1, false) && !gpu_vm_map(a, TEST_VA + 0x1000, &z->pn, 1, false) &&
++	    !gpu_vm_map(a, TEST_VA, &z->pn, 1, false) && !gpu_vm_map(a, TEST_VA + PAGE_SIZE, &not_ram, 1, false)) ||
++	    !test_say("cada una escribe en la suya", test_write(a, TEST_VA, 0xaaaa0001) == GPU_JOB_OK &&
++	    test_write(b, TEST_VA, 0xbbbb0002) == GPU_JOB_OK && test_get(x, 0) == 0xaaaa0001 && test_get(y, 0) == 0xbbbb0002)) {
++		return false;
++	}
++	test_put(z, 0, 0x5ec2e700);
++	if (!test_say("B lee su dato", test_copy(b, TEST_VA + 4, TEST_VA2) == GPU_JOB_OK && test_get(y, 1) == 0x5ec2e700) ||
++	    !test_say("A no puede escribir en lo de B", test_write(a, TEST_VA2, 0xbad) == GPU_JOB_FAULT && test_get(z, 0) == 0x5ec2e700) ||
++	    !test_say("A no puede leer lo de B", test_copy(a, TEST_VA + 4, TEST_VA2) == GPU_JOB_FAULT && test_get(x, 1) != 0x5ec2e700) ||
++	    !test_say("A sigue funcionando", test_write(a, TEST_VA, 0xaaaa0003) == GPU_JOB_OK && test_get(x, 0) == 0xaaaa0003)) {
++		return false;
++	}
++	/* the most important one: a page that was taken away is out of reach, although the GPU has just used it */
++	if (!test_say("quitar una pagina a A", gpu_vm_unmap(a, TEST_VA, 1)) ||
++	    !test_say("A ya no llega a ella", test_write(a, TEST_VA, 0xbad) == GPU_JOB_FAULT && test_get(x, 0) == 0xaaaa0003) ||
++	    !test_say("solo lectura", gpu_vm_map(a, TEST_VA, &x->pn, 1, true) && test_write(a, TEST_VA, 0xbad) == GPU_JOB_FAULT &&
++	    test_get(x, 0) == 0xaaaa0003)) {
++		return false;
++	}
++	return test_say("cerrar las dos", gpu_vm_unmap(a, TEST_VA, 1) && gpu_vm_unmap(b, TEST_VA, 1) && gpu_vm_unmap(b, TEST_VA2, 1) &&
++	           gpu_vm_destroy(a) && gpu_vm_destroy(b));
++}
++
++void
++cepheus_gpu_vm_test(uint32_t rounds)
++{
++	struct test_page p[3] = { { 0 } };
++	const int32_t before = vm_live;
++	uint32_t i = 0;
++	bool ok = true;
++	if (test_a.l1 || test_b.l1) {
++		printf("CEPHEUS GPU: vm: una prueba anterior no acabo bien: reinicia antes de repetirla\n");
++		return;
++	}
++	for (unsigned k = 0; k < 3; ++k) {
++		ok = test_new(&p[k]) && ok;
++	}
++	ok = ok && test_walls(&p[0], &p[1], &p[2]);
++	for (; ok && i < rounds; ++i) {                 /* a different page behind the same address each time */
++		const uint32_t v = 0x10000 + i;
++		ok = gpu_vm_create(&test_a) && gpu_vm_map(&test_a, TEST_VA, &p[i % 3].pn, 1, false) &&
++		    test_write(&test_a, TEST_VA, v) == GPU_JOB_OK && test_get(&p[i % 3], 0) == v && gpu_vm_unmap(&test_a, TEST_VA, 1) &&
++		    gpu_vm_destroy(&test_a);
++	}
++	if (ok) {
++		for (unsigned k = 0; k < 3; ++k) {
++			vm_page_drop(p[k].va);
++		}
++	}
++	/* after a failure the pages stay taken on purpose: the GPU might still reach them */
++	printf("CEPHEUS GPU: vm: %u de %u vueltas; memoria sin devolver: %d; %s\n", i, rounds, vm_live - before,
++	    ok && vm_live == before ? "=== D4 SUPERADA ===" : "FALLO");
++}
++#endif /* ARM64_BOARD_CONFIG_CEPHEUS */
+diff --git a/bsd/dev/cepheus_gpu_vm.h b/bsd/dev/cepheus_gpu_vm.h
+new file mode 100644
+index 0000000..1d0fff1
+--- /dev/null
++++ b/bsd/dev/cepheus_gpu_vm.h
+@@ -0,0 +1,21 @@
++/*
++ * D4: one GPU address space per process. cepheus_gpu_vm.c owns the page tables; cepheus_gpu.c owns the registers and the jobs.
++ * Sources: ARMv8-A long descriptors and SMMUv2 (ARM documents), Mesa's adreno_pm4.xml (MIT) for the packets, and what D1 to D3 measured.
++ */
++#ifndef CEPHEUS_GPU_VM_H
++#define CEPHEUS_GPU_VM_H
++
++enum gpu_job_result {
++	GPU_JOB_OK, GPU_JOB_FAULT,              /* the job touched memory that is not its own; the GPU goes on */
++	GPU_JOB_LOST,                           /* the GPU had to be reset, or is stopped */
++};
++
++/* cepheus_gpu.c. Only the console thread may call these for now. */
++uint64_t cepheus_gpu_kernel_entry(void);        /* L1 entry 0 of the kernel's table: firmware, ring and fence, the same in every table; 0: GPU off */
++bool cepheus_gpu_forget(uint32_t asid);         /* drops the translations that the SMMU remembers; false: it did not confirm */
++enum gpu_job_result cepheus_gpu_job(uint64_t root, uint32_t asid, const uint32_t *pkt, uint32_t n);
++
++/* cepheus_gpu_vm.c */
++void cepheus_gpu_vm_test(uint32_t rounds);
++
++#endif
