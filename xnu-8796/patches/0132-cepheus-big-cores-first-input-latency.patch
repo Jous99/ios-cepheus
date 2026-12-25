@@ -1,0 +1,429 @@
+diff --git a/bsd/dev/cepheus_cpu.c b/bsd/dev/cepheus_cpu.c
+index e8b8a1e..7dce624 100644
+--- a/bsd/dev/cepheus_cpu.c
++++ b/bsd/dev/cepheus_cpu.c
+@@ -9,6 +9,7 @@
+  *
+  * Boot-arg cepheuscpumhz=N: 0 (default) only reads and measures, one minute after boot. Otherwise every cluster goes to its
+  * highest step that is not a boost and does not pass N MHz; a cluster already above that is left alone.
++ * Boot-arg cepheusbig=0: do not send the threads of the screen and the apps to the big cores (sched_prim.c); "c big 0|1" too.
+  * From the PC, UDP port 5141: "c" measures again, "c N" does the same as the boot-arg.
+  *
+  * iOS does not manage the temperature here, so this file does: it reads the sensors of the first TSENS block (the CPU ones are
+@@ -30,6 +31,7 @@ extern int hz;
+ extern struct processor *cpu_to_processor(int cpu);
+ extern struct processor *thread_bind(struct processor *processor);
+ extern unsigned int processor_count;
++extern int cepheus_big_first;           /* osfmk/kern/sched_prim.c */
+ void cepheus_cpu_init(void);
+ void cepheus_cpu_console(const char *line);
+ 
+@@ -217,6 +219,11 @@ cepheus_cpu_console(const char *line)
+ 	while (*line == ' ') {
+ 		++line;
+ 	}
++	if (!strncmp(line, "big ", 4)) {
++		cepheus_big_first = line[4] != '0';
++		printf("CEPHEUS CPU: big cores first: %s\n", cepheus_big_first ? "on" : "off");
++		return;
++	}
+ 	while (*line >= '0' && *line <= '9' && limit <= CPU_MHZ_MAX) {
+ 		limit = limit * 10u + (uint32_t)(*line++ - '0');
+ 	}
+@@ -253,6 +260,7 @@ cpu_thread(__unused void *arg, __unused wait_result_t wr)
+ void
+ cepheus_cpu_init(void)
+ {
++	PE_parse_boot_argn("cepheusbig", &cepheus_big_first, sizeof(cepheus_big_first));
+ 	thread_t thread;
+ 	if (kernel_thread_start(cpu_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+diff --git a/bsd/dev/cepheus_sample.c b/bsd/dev/cepheus_sample.c
+index f72e618..26fb0dd 100644
+--- a/bsd/dev/cepheus_sample.c
++++ b/bsd/dev/cepheus_sample.c
+@@ -16,12 +16,17 @@
+ #include <sys/systm.h>
+ #include <sys/proc.h>
+ #include <sys/proc_internal.h>
++#include <sys/proc_info.h>
++#include <kern/clock.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <pexpert/pexpert.h>
+ 
+ extern task_t proc_task(proc_t);
+ extern int hz;
++struct proc_taskinfo_internal;          /* same layout as struct proc_taskinfo (proc_info.c casts it too) */
++extern void fill_taskprocinfo(task_t task, struct proc_taskinfo_internal *ptinfo);
++extern int scnprintf(char *, size_t, const char *, ...) __printflike(3, 4);
+ extern void cepheus_sample_start(void);
+ 
+ static char cepheus_sample_names[128];
+@@ -78,10 +83,114 @@ cepheus_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 	}
+ }
+ 
++/*
++ * Who uses the processor: every 10 s, the six processes that used most of it, in % of one core. A process that lived and died
++ * between two looks is not seen.
++ */
++#define CEPHEUS_TOP_PROCS       600
++#define CEPHEUS_TOP_LINES       6
++#define CEPHEUS_TOP_SECS        10
++
++static struct cepheus_top {
++	int pid;
++	bool seen;
++	uint64_t total;
++} cepheus_tops[CEPHEUS_TOP_PROCS];
++static struct {
++	int pid;
++	uint64_t used;
++} cepheus_best[CEPHEUS_TOP_LINES];
++static uint64_t cepheus_top_sum;
++
++static int
++cepheus_top_proc(proc_t p, __unused void *arg)
++{
++	struct proc_taskinfo info;
++	struct cepheus_top *slot = NULL, *empty = NULL;
++	int pid = proc_pid(p);
++	task_t task = proc_task(p);
++	if (pid == 0 || task == TASK_NULL) {
++		return PROC_RETURNED;           /* kernel_task: the idle threads are in it */
++	}
++	bzero(&info, sizeof(info));
++	fill_taskprocinfo(task, (struct proc_taskinfo_internal *)&info);
++	uint64_t total = info.pti_total_user + info.pti_total_system;
++	for (int i = 0; i < CEPHEUS_TOP_PROCS && !slot; i++) {
++		if (cepheus_tops[i].pid == pid) {
++			slot = &cepheus_tops[i];
++		} else if (!empty && cepheus_tops[i].pid == 0) {
++			empty = &cepheus_tops[i];
++		}
++	}
++	uint64_t used = slot && total >= slot->total ? total - slot->total : total;
++	slot = slot ? slot : empty;
++	if (!slot) {
++		return PROC_RETURNED;
++	}
++	slot->pid = pid;
++	slot->total = total;
++	slot->seen = true;
++	cepheus_top_sum += used;
++	for (int i = 0; i < CEPHEUS_TOP_LINES; i++) {
++		if (used > cepheus_best[i].used) {
++			for (int j = CEPHEUS_TOP_LINES - 1; j > i; j--) {
++				cepheus_best[j] = cepheus_best[j - 1];
++			}
++			cepheus_best[i].pid = pid;
++			cepheus_best[i].used = used;
++			break;
++		}
++	}
++	return PROC_RETURNED;
++}
++
++static unsigned
++cepheus_top_percent(uint64_t ticks, uint64_t span)
++{
++	return span ? (unsigned)(ticks * 100 / span) : 0;
++}
++
++static void
++cepheus_top_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static int chan;
++	uint64_t last = 0;
++	(void)tsleep(&chan, PZERO, "cepheustop", 60 * hz);
++	for (;;) {
++		bzero(cepheus_best, sizeof(cepheus_best));
++		cepheus_top_sum = 0;
++		uint64_t now = mach_absolute_time();
++		proc_iterate(PROC_ALLPROCLIST, cepheus_top_proc, NULL, NULL, NULL);
++		for (int i = 0; i < CEPHEUS_TOP_PROCS; i++) {
++			if (!cepheus_tops[i].seen) {
++				cepheus_tops[i].pid = 0;
++			}
++			cepheus_tops[i].seen = false;
++		}
++		if (last) {
++			char line[256];
++			int n = 0;
++			for (int i = 0; i < CEPHEUS_TOP_LINES && cepheus_best[i].used; i++) {
++				char name[32];
++				proc_name(cepheus_best[i].pid, name, sizeof(name));
++				n += scnprintf(line + n, sizeof(line) - (size_t)n, " %s %u", name,
++				    cepheus_top_percent(cepheus_best[i].used, now - last));
++			}
++			line[n] = 0;
++			printf("CEPHEUS TOP: all %u%% of 800:%s\n", cepheus_top_percent(cepheus_top_sum, now - last), line);
++		}
++		last = now;
++		(void)tsleep(&chan, PZERO, "cepheustop", CEPHEUS_TOP_SECS * hz);
++	}
++}
++
+ void
+ cepheus_sample_start(void)
+ {
+ 	thread_t thread;
++	if (kernel_thread_start(cepheus_top_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ 	if (kernel_thread_start(cepheus_sample_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/iokit/Kernel/arm/NabuFramebuffer.cpp b/iokit/Kernel/arm/NabuFramebuffer.cpp
+index 522f98a..a85a1d0 100644
+--- a/iokit/Kernel/arm/NabuFramebuffer.cpp
++++ b/iokit/Kernel/arm/NabuFramebuffer.cpp
+@@ -118,13 +118,19 @@ public:
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 	/* What the screen costs, printed every 5 s while something moves (all under fLock) */
+ 	struct {
+-		uint32_t frames, copies, gaps, draws;
++		uint32_t frames, copies, fresh, gaps, draws;
+ 		uint64_t copyTotal, copyMax, gapTotal, drawTotal, drawMax;
+ 		uint64_t cores;           /* cores that handed over a frame */
+ 	} fStat;
+ 	uint64_t      fStatNext, fLastSwap, fBeginTime;
+ 	void statTick(uint64_t now);
+ 	uint64_t      fNextVsync;
++	/* From a touch or key to the picture: a sparse hash tells a new image from a repeated one (all but fHash under fLock) */
++	uint64_t      fHash, fLastHash, fLastNew;
++	uint64_t      fInput, fInputBegin;      /* time of the touch or key, 0 = none waiting; first SwapBegin after it */
++	const char   *fInputWhat;
++	void input(const char *what, uint64_t when);
++	void shown(uint64_t handed, uint64_t done);
+ 	void nextVsync(IOTimerEventSource *timer);
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -136,6 +142,8 @@ public:
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
++static AppleCLCD *gCepheusCLCD;
++
+ class IOMobileFramebufferUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
+ 
+@@ -211,6 +219,7 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	registerService();
++	gCepheusCLCD = this;
+ 	IOLog("CEPHEUS FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 	return true;
+@@ -268,6 +277,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	fb->statTick(now);
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+ 	uint8_t *rec = NULL;
++	uint64_t handed = fb->fLastSwap;
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(CEPHEUS_FB_SWAP_REC_SIZE);
+ 		if (rec != NULL) {
+@@ -279,7 +289,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	if (rec != NULL) {
+ 		uint64_t t0 = mach_absolute_time();
+ 		fb->present(rec);
+-		uint64_t took = mach_absolute_time() - t0;
++		uint64_t done = mach_absolute_time(), took = done - t0;
+ 		IOFreeData(rec, CEPHEUS_FB_SWAP_REC_SIZE);
+ 		IOLockLock(fb->fLock);
+ 		fb->fStat.copies++;
+@@ -287,6 +297,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		if (took > fb->fStat.copyMax) {
+ 			fb->fStat.copyMax = took;
+ 		}
++		fb->shown(handed, done);
+ 		IOLockUnlock(fb->fLock);
+ 	}
+ 	fb->nextVsync(sender);
+@@ -309,15 +320,56 @@ AppleCLCD::statTick(uint64_t now)
+ 	}
+ 	if (fStatNext != 0 && fStat.frames > 1) {
+ 		IOLog("CEPHEUS FB: 5 s: %u frames from backboardd, %u us between them, drawing %u us (max %u), cores 0x%llx; "
+-		    "%u copies to the panel, %u us (max %u)\n", fStat.frames, fb_us(fStat.gapTotal, fStat.gaps),
++		    "%u copies to the panel (%u new images), %u us (max %u)\n", fStat.frames, fb_us(fStat.gapTotal, fStat.gaps),
+ 		    fb_us(fStat.drawTotal, fStat.draws), fb_us(fStat.drawMax, 1), fStat.cores, fStat.copies,
+-		    fb_us(fStat.copyTotal, fStat.copies), fb_us(fStat.copyMax, 1));
++		    fStat.fresh, fb_us(fStat.copyTotal, fStat.copies), fb_us(fStat.copyMax, 1));
+ 	}
+ 	bzero(&fStat, sizeof(fStat));
+ 	nanoseconds_to_absolutetime(5 * NSEC_PER_SEC, &fStatNext);
+ 	fStatNext += now;
+ }
+ 
++/* A touch or a key. Only when the screen was still: otherwise the next image is not an answer to it. */
++void
++AppleCLCD::input(const char *what, uint64_t when)
++{
++	uint64_t still = 0;
++	nanoseconds_to_absolutetime(NSEC_PER_SEC / 3, &still);
++	IOLockLock(fLock);
++	if (fInput == 0 || when > fInput + 6 * still) {         /* the finger going up does not replace its touch */
++		fInput = when > fLastNew + still ? when : 0;
++		fInputBegin = 0;
++		fInputWhat = what;
++	}
++	IOLockUnlock(fLock);
++}
++
++extern "C" void
++cepheus_fb_input(const char *what, uint64_t when)
++{
++	if (gCepheusCLCD) {
++		gCepheusCLCD->input(what, when);
++	}
++}
++
++/* An image is on the panel (fLock held): was it a new one, and the first after a touch or key? */
++void
++AppleCLCD::shown(uint64_t handed, uint64_t done)
++{
++	if (fHash == fLastHash) {
++		return;
++	}
++	fLastHash = fHash;
++	fLastNew = done;
++	fStat.fresh++;
++	if (fInput != 0 && handed > fInput) {
++		IOLog("CEPHEUS FB: %s: backboardd starts an image after %u ms, hands over a new one after %u ms, on the panel after %u ms\n",
++		    fInputWhat, fInputBegin ? fb_us(fInputBegin - fInput, 1000) : 0, fb_us(handed - fInput, 1000),
++		    fb_us(done - fInput, 1000));
++		fInput = 0;
++	}
++}
++
+ void
+ AppleCLCD::addClient(IOMobileFramebufferUserClient *client)
+ {
+@@ -400,6 +452,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 
++	uint64_t hash = 0xcbf29ce484222325ULL;
+ 	for (uint32_t layer = 0; layer < CEPHEUS_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -468,6 +521,12 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		if (src != 0 && bpe == 4) {
+ 			for (int32_t y = 0; y < h; y++) {
++				if ((y & 15) == 0) {
++					const uint32_t *row = (const uint32_t *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow);
++					for (int32_t x = 0; x < w; x += 16) {
++						hash = (hash ^ row[sx + x]) * 0x100000001b3ULL;
++					}
++				}
+ 				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
+@@ -475,6 +534,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		s->release();
+ 	}
++	fHash = hash;
+ }
+ 
+ bool
+@@ -565,6 +625,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		IOLockLock(fFB->fLock);
+ 		out[0] = ++fFB->fSwapID;
+ 		fFB->fBeginTime = mach_absolute_time();
++		if (fFB->fInput != 0 && fFB->fInputBegin == 0) {
++			fFB->fInputBegin = fFB->fBeginTime;
++		}
+ 		IOLockUnlock(fFB->fLock);
+ 		outCount = 1;
+ 		break;
+diff --git a/iokit/Kernel/arm/hid/NabuHID.cpp b/iokit/Kernel/arm/hid/NabuHID.cpp
+index 5b25652..0f54722 100644
+--- a/iokit/Kernel/arm/hid/NabuHID.cpp
++++ b/iokit/Kernel/arm/hid/NabuHID.cpp
+@@ -30,6 +30,7 @@
+ #include "IOHIDUsageTables.h"
+ 
+ extern "C" uint64_t mach_absolute_time(void);
++extern "C" void cepheus_fb_input(const char *what, uint64_t when);      /* NabuFramebuffer.cpp */
+ 
+ /* One open client: the user client and its event callback. */
+ class IOHIDEventServiceClient : public OSObject {
+@@ -404,6 +405,9 @@ NabuHIDButtons::key(UInt32 usage, bool down)
+ 	if (event) {
+ 		IOLog("CEPHEUS HID: key 0x%x %s (%u clients)\n", (unsigned)usage, down ? "down" : "up",
+ 		    _clients ? _clients->getCount() : 0);
++		if (down) {
++			cepheus_fb_input("key", mach_absolute_time());
++		}
+ 		dispatchEvent(event);
+ 		event->release();
+ 	}
+@@ -551,6 +555,9 @@ NabuHIDTouch::touch(int finger, bool down, int x, int y)
+ 		IOLog("CEPHEUS HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y,
+ 		    fEdge[finger] ? " edge" : "");
+ 	}
++	if (was != down) {
++		cepheus_fb_input(down ? "touch" : "finger up", now);
++	}
+ 	dispatchEvent(collection);
+ 	collection->release();
+ }
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 8e29586..040e396 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5021,6 +5021,36 @@ choose_next_pset(
+  *	The thread must be locked.  The pset must be locked,
+  *	and the resulting pset is locked on return.
+  */
++#if defined(ARM64_BOARD_CONFIG_CEPHEUS)
++/*
++ * SM8150: cpu0-3 are small cores and cpu4-7 big ones, but there is one processor set, whose search takes the idle core with
++ * the lowest number: always a small one. While this is on, user threads from user-initiated priority up look for an idle
++ * big core first and the rest (daemons, kernel threads) for a small one. With none of its kind idle, the normal search
++ * decides. Boot-arg cepheusbig=0 or the USB console command "c big 0" turns it off.
++ */
++#define CEPHEUS_BIG_CORES       0xf0ull
++#define CEPHEUS_SMALL_CORES     0x0full
++int cepheus_big_first = 1;
++
++static processor_t
++cepheus_choose_idle(processor_set_t pset, processor_t hint, thread_t thread)
++{
++	if (!cepheus_big_first || pset->cpu_set_low != 0 || thread->sched_pri >= BASEPRI_RTQUEUES) {
++		return PROCESSOR_NULL;
++	}
++	bool big = thread->sched_pri >= BASEPRI_USER_INITIATED && thread->sched_pri <= MAXPRI_USER;
++	uint64_t idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->primary_map & pset->recommended_bitmask &
++	    (big ? CEPHEUS_BIG_CORES : CEPHEUS_SMALL_CORES);
++	if (idle == 0) {
++		return PROCESSOR_NULL;
++	}
++	if (hint != PROCESSOR_NULL && hint->processor_set == pset && bit_test(idle, hint->cpu_id)) {
++		return hint;
++	}
++	return processor_array[big ? bit_first(idle) : lsb_first(idle)];
++}
++#endif /* ARM64_BOARD_CONFIG_CEPHEUS */
++
+ processor_t
+ choose_processor(
+ 	processor_set_t         starting_pset,
+@@ -5041,6 +5071,13 @@ choose_processor(
+ 		processor = processor->processor_primary;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_CEPHEUS)
++	processor_t kind = cepheus_choose_idle(pset, processor, thread);
++	if (kind != PROCESSOR_NULL) {
++		return kind;
++	}
++#endif /* ARM64_BOARD_CONFIG_CEPHEUS */
++
+ 	/*
+ 	 * Only consult platform layer if pset is active, which
+ 	 * it may not be in some cases when a multi-set system
