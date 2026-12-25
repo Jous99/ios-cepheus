@@ -1,0 +1,236 @@
+diff --git a/bsd/dev/cepheus_cpu.c b/bsd/dev/cepheus_cpu.c
+index 992c03f..e8b8a1e 100644
+--- a/bsd/dev/cepheus_cpu.c
++++ b/bsd/dev/cepheus_cpu.c
+@@ -10,6 +10,10 @@
+  * Boot-arg cepheuscpumhz=N: 0 (default) only reads and measures, one minute after boot. Otherwise every cluster goes to its
+  * highest step that is not a boost and does not pass N MHz; a cluster already above that is left alone.
+  * From the PC, UDP port 5141: "c" measures again, "c N" does the same as the boot-arg.
++ *
++ * iOS does not manage the temperature here, so this file does: it reads the sensors of the first TSENS block (the CPU ones are
++ * among them) every 2 seconds. At CPU_HOT every cluster goes down to at most CPU_COOL_MHZ, and back up below CPU_WARM.
++ * Without a sensor that answers, no clock is raised.
+  */
+ #if defined(ARM64_BOARD_CONFIG_CEPHEUS)
+ #include <sys/param.h>
+@@ -37,6 +41,19 @@ void cepheus_cpu_console(const char *line);
+ #define OSM_SIZE        0x1400u
+ #define CPU_MHZ_MIN     300u
+ #define CPU_MHZ_MAX     3000u
++#define CPU_COOL_MHZ    1000u
++
++#define TSENS_PA        0x0c263000u
++#define TSENS_SIZE      0x200u
++#define TSENS_STATUS    0xa0u           /* one word for each sensor: bit 21 valid, 11:0 signed tenths of a degree */
++#define TSENS_COUNT     16u
++#define CPU_HOT         850             /* tenths of a degree, inside the chip */
++#define CPU_WARM        700
++#define CPU_NO_TEMP     (-1000)
++
++static vm_offset_t tsens;
++static uint32_t cpu_limit;              /* MHz asked for; 0 = the clocks were never touched */
++static bool cpu_hot;
+ 
+ static struct {
+ 	const char *name;
+@@ -65,9 +82,30 @@ osm_row_mhz10(uint32_t row)
+ 	return (row >> 30) ? (row & 0xffu) * 192u : 3000u;
+ }
+ 
+-/* Print one block and, if limit is not 0, raise it. */
++/* The hottest sensor, in tenths of a degree, or CPU_NO_TEMP. */
++static int
++cpu_temp(void)
++{
++	int max = CPU_NO_TEMP;
++	if (!tsens) {
++		tsens = ml_io_map(TSENS_PA, TSENS_SIZE);
++	}
++	for (uint32_t i = 0; tsens && i < TSENS_COUNT; ++i) {
++		uint32_t v = *(volatile uint32_t *)(tsens + TSENS_STATUS + 4u * i);
++		int t = (int)(v & 0xfffu);
++		if (t & 0x800) {
++			t -= 0x1000;
++		}
++		if ((v & (1u << 21)) && t > 0 && t < 1300 && t > max) {
++			max = t;
++		}
++	}
++	return max;
++}
++
++/* Print one block and, if limit is not 0, raise it; with down set, lower it too. */
+ static void
+-osm_block(unsigned d, uint32_t limit)
++osm_block(unsigned d, uint32_t limit, bool down)
+ {
+ 	if (!osm[d].va) {
+ 		osm[d].va = ml_io_map(osm[d].pa, OSM_SIZE);
+@@ -99,7 +137,7 @@ osm_block(unsigned d, uint32_t limit)
+ 	}
+ 	printf("CEPHEUS CPU: %s: %u steps, now step %u (%u MHz), highest %u MHz\n", osm[d].name, rows, now, now10 / 10u,
+ 	    top10 / 10u);
+-	if (!limit || rows < 2 || now >= rows || best10 <= now10) {
++	if (!limit || rows < 2 || now >= rows || best == now || (best10 < now10 && !down)) {
+ 		return;
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+@@ -156,12 +194,18 @@ cpu_run(uint32_t limit)
+ 		printf("CEPHEUS CPU: %u MHz is outside %u-%u, nothing changed\n", limit, CPU_MHZ_MIN, CPU_MHZ_MAX);
+ 		limit = 0;
+ 	}
+-	printf("CEPHEUS CPU: %u cores in use\n", processor_count);
++	int t = cpu_temp();
++	printf("CEPHEUS CPU: %u cores in use, hottest sensor %d.%d C\n", processor_count, t / 10, t < 0 ? 0 : t % 10);
++	if (limit && (t == CPU_NO_TEMP || t >= CPU_WARM)) {
++		printf("CEPHEUS CPU: %s, clocks not raised\n", t == CPU_NO_TEMP ? "no temperature" : "too hot now");
++		limit = 0;
++	}
+ 	cpu_report();
+ 	for (unsigned d = 0; d < OSM_COUNT; ++d) {
+-		osm_block(d, limit);
++		osm_block(d, limit, cpu_limit != 0);
+ 	}
+ 	if (limit) {
++		cpu_limit = limit;
+ 		cpu_report();
+ 	}
+ }
+@@ -179,6 +223,7 @@ cepheus_cpu_console(const char *line)
+ 	cpu_run(limit);
+ }
+ 
++__attribute__((noreturn))
+ static void
+ cpu_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -187,6 +232,22 @@ cpu_thread(__unused void *arg, __unused wait_result_t wr)
+ 	PE_parse_boot_argn("cepheuscpumhz", &limit, sizeof(limit));
+ 	(void)tsleep(&chan, PZERO, "cepheuscpu", 60 * hz);
+ 	cpu_run(limit);
++	for (unsigned n = 1;; ++n) {
++		(void)tsleep(&chan, PZERO, "cepheuscpu", 2 * hz);
++		int t = cpu_temp();
++		if (n % 30u == 0) {
++			printf("CEPHEUS CPU: hottest sensor %d.%d C%s\n", t / 10, t < 0 ? 0 : t % 10, cpu_hot ? ", clocks lowered" : "");
++		}
++		bool hot = cpu_hot ? (t == CPU_NO_TEMP || t > CPU_WARM) : (t == CPU_NO_TEMP || t >= CPU_HOT);
++		if (!cpu_limit || hot == cpu_hot) {
++			continue;
++		}
++		cpu_hot = hot;
++		printf("CEPHEUS CPU: hottest sensor %d.%d C, clocks %s\n", t / 10, t < 0 ? 0 : t % 10, hot ? "down" : "up again");
++		for (unsigned d = 0; d < OSM_COUNT; ++d) {
++			osm_block(d, hot ? MIN(CPU_COOL_MHZ, cpu_limit) : cpu_limit, true);
++		}
++	}
+ }
+ 
+ void
+diff --git a/iokit/Kernel/arm/NabuFramebuffer.cpp b/iokit/Kernel/arm/NabuFramebuffer.cpp
+index 335d511..ae1163f 100644
+--- a/iokit/Kernel/arm/NabuFramebuffer.cpp
++++ b/iokit/Kernel/arm/NabuFramebuffer.cpp
+@@ -116,6 +116,14 @@ public:
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
++	/* What the screen costs, printed every 5 s while something moves (all under fLock) */
++	struct {
++		uint32_t frames, copies, gaps, draws;
++		uint64_t copyTotal, copyMax, gapTotal, drawTotal, drawMax;
++		uint64_t cores;           /* cores that handed over a frame */
++	} fStat;
++	uint64_t      fStatNext, fLastSwap, fBeginTime;
++	void statTick(uint64_t now);
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+@@ -242,6 +250,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		sender->setTimeoutUS(CEPHEUS_FB_VSYNC_US);
+ 		return;
+ 	}
++	fb->statTick(now);
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+@@ -253,12 +262,47 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	}
+ 	IOLockUnlock(fb->fLock);
+ 	if (rec != NULL) {
++		uint64_t t0 = mach_absolute_time();
+ 		fb->present(rec);
++		uint64_t took = mach_absolute_time() - t0;
+ 		IOFreeData(rec, CEPHEUS_FB_SWAP_REC_SIZE);
++		IOLockLock(fb->fLock);
++		fb->fStat.copies++;
++		fb->fStat.copyTotal += took;
++		if (took > fb->fStat.copyMax) {
++			fb->fStat.copyMax = took;
++		}
++		IOLockUnlock(fb->fLock);
+ 	}
+ 	sender->setTimeoutUS(CEPHEUS_FB_VSYNC_US);
+ }
+ 
++static uint32_t
++fb_us(uint64_t ticks, uint32_t count)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(ticks, &ns);
++	return count ? (uint32_t)(ns / 1000 / count) : 0;
++}
++
++/* Called with fLock held. "between" only counts frames less than 0.5 s apart: that is an animation. */
++void
++AppleCLCD::statTick(uint64_t now)
++{
++	if (now < fStatNext) {
++		return;
++	}
++	if (fStatNext != 0 && fStat.frames > 1) {
++		IOLog("CEPHEUS FB: 5 s: %u frames from backboardd, %u us between them, drawing %u us (max %u), cores 0x%llx; "
++		    "%u copies to the panel, %u us (max %u)\n", fStat.frames, fb_us(fStat.gapTotal, fStat.gaps),
++		    fb_us(fStat.drawTotal, fStat.draws), fb_us(fStat.drawMax, 1), fStat.cores, fStat.copies,
++		    fb_us(fStat.copyTotal, fStat.copies), fb_us(fStat.copyMax, 1));
++	}
++	bzero(&fStat, sizeof(fStat));
++	nanoseconds_to_absolutetime(5 * NSEC_PER_SEC, &fStatNext);
++	fStatNext += now;
++}
++
+ void
+ AppleCLCD::addClient(IOMobileFramebufferUserClient *client)
+ {
+@@ -302,6 +346,23 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, CEPHEUS_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
++	uint64_t now = mach_absolute_time(), half = 0;
++	nanoseconds_to_absolutetime(NSEC_PER_SEC / 2, &half);
++	fStat.frames++;
++	fStat.cores |= 1ULL << ((__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 7);
++	if (fLastSwap != 0 && now - fLastSwap < half) {
++		fStat.gaps++;
++		fStat.gapTotal += now - fLastSwap;
++	}
++	fLastSwap = now;
++	if (fBeginTime != 0) {
++		fStat.draws++;
++		fStat.drawTotal += now - fBeginTime;
++		if (now - fBeginTime > fStat.drawMax) {
++			fStat.drawMax = now - fBeginTime;
++		}
++		fBeginTime = 0;
++	}
+ 	IOLockUnlock(fLock);
+ 	if ((++cepheus_fb_swap_count % 1000) == 0) {
+ 		IOLog("CEPHEUS FB: %llu swaps\n", cepheus_fb_swap_count);
+@@ -488,6 +549,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	case kNabuFBSwapBegin:
+ 		IOLockLock(fFB->fLock);
+ 		out[0] = ++fFB->fSwapID;
++		fFB->fBeginTime = mach_absolute_time();
+ 		IOLockUnlock(fFB->fLock);
+ 		outCount = 1;
+ 		break;
