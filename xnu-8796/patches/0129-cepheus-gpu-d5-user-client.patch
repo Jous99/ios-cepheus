@@ -1,0 +1,605 @@
+diff --git a/bsd/dev/cepheus_gpu.c b/bsd/dev/cepheus_gpu.c
+index 9e6c40a..bec3bbe 100644
+--- a/bsd/dev/cepheus_gpu.c
++++ b/bsd/dev/cepheus_gpu.c
+@@ -2124,7 +2124,7 @@ job_reset(void)
+ 	return AU_RUN("reinicio: GPU de vuelta", up) && au_cp_start() && au_secure_and_write();
+ }
+ 
+-/* Sends n words plus the fence and waits. The caller is the only one that uses the GPU (the console thread). */
++/* Sends n words plus the fence and waits. The caller holds the lock. */
+ static bool
+ job_run(const uint32_t *pkt, uint32_t n, bool irq)
+ {
+@@ -2191,6 +2191,12 @@ job_run(const uint32_t *pkt, uint32_t n, bool irq)
+ 	return false;
+ }
+ 
++bool
++cepheus_gpu_ready(void)
++{
++	return job_ready && !job_dead;
++}
++
+ static bool
+ job_ok(void)
+ {
+@@ -2207,9 +2213,19 @@ cepheus_gpu_kernel_entry(void)
+ 	return job_ok() ? (gpu_ram_pa + AU_GL2) | 3 : 0;
+ }
+ 
++uint32_t
++cepheus_gpu_next_fence(uint64_t *va)
++{
++	*va = AU_VA_DATA + (JOB_FENCE - AU_DATA);
++	return job_seq + 1;
++}
++
+ bool
+ cepheus_gpu_forget(uint32_t asid)
+ {
++	if (job_dead) {                                                 /* nobody knows what the GPU does, nor with which table */
++		return false;
++	}
+ 	*(volatile uint32_t *)(gpu_smmu + 0x8610) = asid;               /* TLBIASID, TLBSYNC, TLBSTATUS of bank 0 */
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	*(volatile uint32_t *)(gpu_smmu + 0x87f0) = 0;
+@@ -2327,8 +2343,8 @@ gpu_cmd_bad(const char *args)
+ 	}
+ }
+ 
+-void
+-cepheus_gpu_console(const char *line)
++static void
++gpu_console(const char *line)
+ {
+ 	while (*line == ' ') {
+ 		++line;
+@@ -2377,6 +2393,10 @@ cepheus_gpu_console(const char *line)
+ 		if (gpu_words(gpu_cmd(line, "vm"), &n, 1) >= 0 && n <= 0x10000 && job_ok()) {
+ 			cepheus_gpu_vm_test(n);
+ 		}
++	} else if (gpu_cmd(line, "ib")) {
++		if (job_ok()) {
++			cepheus_gpu_ib_test();
++		}
+ 	} else if (gpu_cmd(line, "bad")) {
+ 		gpu_cmd_bad(gpu_cmd(line, "bad"));
+ 	} else if (gpu_cmd(line, "scm")) {
+@@ -2384,11 +2404,19 @@ cepheus_gpu_console(const char *line)
+ 	} else if (line[0] == 'r' && (line[1] == 0 || line[1] == ' ')) {
+ 		gpu_read(line + 1);
+ 	} else {
+-		printf("CEPHEUS GPU: comandos: survey | g1 | smmu [map|cb N|wtest|gtest] | r | w | wq | wm | poll | ram | rr | rw | el | scm | zap | auto | gic | run N [irq] | reset | vm [N] | bad mem/op/reg/hang\n");
++		printf("CEPHEUS GPU: comandos: survey | g1 | smmu [map|cb N|wtest|gtest] | r | w | wq | wm | poll | ram | rr | rw | el | scm | zap | auto | gic | run N [irq] | reset | vm [N] | ib | bad mem/op/reg/hang\n");
+ 	}
+ }
+ 
+-/* Called over and over by the thread that also runs the console, so the two never touch the GPU at the same time. */
++void
++cepheus_gpu_console(const char *line)
++{
++	cepheus_gpu_lock(true);
++	gpu_console(line);
++	cepheus_gpu_lock(false);
++}
++
++/* Called over and over by the thread that also runs the console. */
+ void
+ cepheus_gpu_tick(void)
+ {
+diff --git a/bsd/dev/cepheus_gpu_vm.c b/bsd/dev/cepheus_gpu_vm.c
+index 26fa745..b2ebd87 100644
+--- a/bsd/dev/cepheus_gpu_vm.c
++++ b/bsd/dev/cepheus_gpu_vm.c
+@@ -15,6 +15,8 @@
+ #include <mach/mach_time.h>
+ #include <machine/machine_routines.h>
+ #include <arm/caches_internal.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
+ #include <dev/cepheus_gpu_vm.h>
+@@ -327,4 +329,229 @@ cepheus_gpu_vm_test(uint32_t rounds)
+ 	printf("CEPHEUS GPU: vm: %u de %u vueltas; memoria sin devolver: %d; %s\n", i, rounds, vm_live - before,
+ 	    ok && vm_live == before ? "=== D4 SUPERADA ===" : "FALLO");
+ }
++
++/*
++ * g ib: D5, step 1. The orders of a process will come in a buffer that the process writes, and the GPU jumps to it with
++ * CP_INDIRECT_BUFFER. Each buffer here is one that a hostile app could send: A tries to get out of its space.
++ */
++#define TEST_IB         (TEST_VA + PAGE_SIZE)
++
++static enum gpu_job_result
++test_ib(struct test_page *ib, const uint32_t *words, uint32_t n)
++{
++	const uint32_t pkt[4] = { 0x70bf8003, (uint32_t)TEST_IB, (uint32_t)(TEST_IB >> 32), n };                         /* CP_INDIRECT_BUFFER */
++	memcpy((void *)ib->va, words, 4 * n);
++	flush_dcache64((addr64_t)ib->pa, (unsigned)PAGE_SIZE, TRUE);
++	return cepheus_gpu_job(test_a.root, test_a.asid, pkt, 4);
++}
++
++static bool
++test_ib_all(struct test_page *x, struct test_page *ib, struct test_page *z)
++{
++	struct gpu_vm *a = &test_a, *b = &test_b;
++	const uint32_t va = (uint32_t)TEST_VA, va_hi = (uint32_t)(TEST_VA >> 32), other = (uint32_t)TEST_VA2, other_hi = (uint32_t)(TEST_VA2 >> 32);
++	uint64_t fence_va;
++	if (!test_say("dos memorias separadas", gpu_vm_create(a) && gpu_vm_create(b) && gpu_vm_map(a, TEST_VA, &x->pn, 1, false) &&
++	    gpu_vm_map(a, TEST_IB, &ib->pn, 1, true) && gpu_vm_map(b, TEST_VA2, &z->pn, 1, false) &&
++	    gpu_vm_map(b, TEST_IB, &ib->pn, 1, true))) {                /* also in B, so that the orders do not vanish if A does get there */
++		return false;
++	}
++	const uint32_t good[] = { 0x703d8003, va, va_hi, 0x1b000001 };
++	/* CP_SMMU_TABLE_UPDATE to the table of B, CP_WAIT_FOR_IDLE, and a write to an address that only B has */
++	const uint32_t table[] = { 0x70d30004, (uint32_t)b->root, (uint32_t)(b->root >> 32) | b->asid << 16, 0, 0, 0x70268000,
++		                   0x703d8003, other, other_hi, 0xbad };
++	const uint32_t reg[] = { 0x400e0001, 1 };                                       /* 0xe00 = 1, the value it already has */
++	const uint32_t unprotect[] = { 0x70df0001, 0, 0x400e0001, 1 };                  /* CP_SET_PROTECTED_MODE off, and the same */
++	const uint32_t ring[] = { 0x703d8003, 0x10008000, 0, 0xbad };                   /* read only for everybody */
++	test_put(z, 0, 0x5ec2e700);
++	if (!test_say("ordenes en memoria de A", test_ib(ib, good, 4) == GPU_JOB_OK && test_get(x, 0) == 0x1b000001) ||
++	    !test_say("A no puede cambiar de memoria", test_ib(ib, table, 10) != GPU_JOB_OK && test_get(z, 0) == 0x5ec2e700) ||
++	    !test_say("A no puede tocar un registro protegido", test_ib(ib, reg, 2) == GPU_JOB_LOST) ||
++	    !test_say("A no puede quitar la proteccion", test_ib(ib, unprotect, 4) == GPU_JOB_LOST) ||
++	    !test_say("A no puede escribir en el anillo", test_ib(ib, ring, 4) == GPU_JOB_FAULT)) {
++		return false;
++	}
++	/* A says that it has finished and goes on working: the kernel must not believe it, or it would release memory in use */
++	const uint32_t seq = cepheus_gpu_next_fence(&fence_va);
++	const uint32_t lie[] = { 0x703d8003, (uint32_t)fence_va, (uint32_t)(fence_va >> 32), seq, 0x70bc8006, 3 | 1u << 4, va, va_hi, 1, 0xffffffff, 16 };
++	if (!test_say("un aviso de fin falso no engana al kernel", test_ib(ib, lie, 11) == GPU_JOB_LOST) ||
++	    !test_say("A sigue funcionando", (test_put(x, 0, 0), test_ib(ib, good, 4)) == GPU_JOB_OK && test_get(x, 0) == 0x1b000001)) {
++		return false;
++	}
++	return test_say("cerrar las dos", gpu_vm_unmap(a, TEST_VA, 1) && gpu_vm_unmap(a, TEST_IB, 1) && gpu_vm_unmap(b, TEST_VA2, 1) &&
++	           gpu_vm_unmap(b, TEST_IB, 1) && gpu_vm_destroy(a) && gpu_vm_destroy(b));
++}
++
++void
++cepheus_gpu_ib_test(void)
++{
++	struct test_page p[3] = { { 0 } };
++	bool ok = true;
++	if (test_a.l1 || test_b.l1) {
++		printf("CEPHEUS GPU: ib: una prueba anterior no acabo bien: reinicia antes de repetirla\n");
++		return;
++	}
++	for (unsigned k = 0; k < 3; ++k) {
++		ok = test_new(&p[k]) && ok;
++	}
++	ok = ok && test_ib_all(&p[0], &p[1], &p[2]);
++	for (unsigned k = 0; ok && k < 3; ++k) {
++		vm_page_drop(p[k].va);
++	}
++	printf("CEPHEUS GPU: ib: %s\n", ok ? "=== D5 PASO 1 SUPERADO ===" : "FALLO: la GPU no se puede abrir a las apps");
++}
++
++/* D5: what a process may ask for. Everything that it says is checked here; what its orders do is up to the SMMU and to CP_PROTECT. */
++#define CLIENT_BUFFERS  512u            /* shortcut: kalloc_type takes 16 KiB at most; a list if Metal needs more */
++#define CLIENT_PAGES    16384u          /* shortcut: 256 MiB per process, less than the tables hold; grow both for Metal */
++
++struct gpu_client {
++	struct gpu_vm vm;
++	uint32_t pages;
++	struct {
++		uint64_t va;                    /* 0: free */
++		uint32_t pages;
++		void *owner;
++	} buf[CLIENT_BUFFERS];
++};
++
++static LCK_GRP_DECLARE(gpu_lock_grp, "cepheus_gpu");
++static LCK_MTX_DECLARE(gpu_lock, &gpu_lock_grp);
++
++/* shortcut: one lock for everything, also while a job runs (1 s at most); a queue when several processes draw at a time */
++void
++cepheus_gpu_lock(bool take)
++{
++	if (take) {
++		lck_mtx_lock(&gpu_lock);
++	} else {
++		lck_mtx_unlock(&gpu_lock);
++	}
++}
++
++struct gpu_client *
++cepheus_gpu_open(void)
++{
++	struct gpu_client *c = kalloc_type(struct gpu_client, Z_WAITOK | Z_ZERO);
++	if (!c) {
++		return NULL;
++	}
++	cepheus_gpu_lock(true);
++	const bool ok = cepheus_gpu_ready() && gpu_vm_create(&c->vm);
++	cepheus_gpu_lock(false);
++	if (!ok) {
++		kfree_type(struct gpu_client, c);
++		return NULL;
++	}
++	return c;
++}
++
++/* The first gap where the pages fit */
++static uint64_t
++client_gap(const struct gpu_client *c, uint32_t pages)
++{
++	uint64_t va = VM_START;
++	for (uint32_t i = 0; i < CLIENT_BUFFERS; ++i) {
++		if (c->buf[i].va && va < c->buf[i].va + (uint64_t)c->buf[i].pages * PAGE_SIZE && c->buf[i].va < va + (uint64_t)pages * PAGE_SIZE) {
++			va = c->buf[i].va + (uint64_t)c->buf[i].pages * PAGE_SIZE;
++			i = UINT32_MAX;         /* it moved: look at all of them again */
++		}
++	}
++	return va;
++}
++
++uint64_t
++cepheus_gpu_buffer_map(struct gpu_client *c, void *owner, uint32_t pages, ppnum_t (*page)(void *owner, uint32_t i))
++{
++	uint32_t slot = 0, n = 0;
++	uint64_t va = 0;
++	cepheus_gpu_lock(true);
++	while (slot < CLIENT_BUFFERS && c->buf[slot].va) {
++		++slot;
++	}
++	if (cepheus_gpu_ready() && slot < CLIENT_BUFFERS && pages && pages <= CLIENT_PAGES - c->pages) {
++		va = client_gap(c, pages);
++		for (; n < pages; ++n) {
++			const ppnum_t pn = page(owner, n);
++			if (!gpu_vm_map(&c->vm, va + (uint64_t)n * PAGE_SIZE, &pn, 1, false)) {
++				break;
++			}
++		}
++		if (n == pages) {
++			c->buf[slot].va = va;
++			c->buf[slot].pages = pages;
++			c->buf[slot].owner = owner;
++			c->pages += pages;
++		} else {
++			/* no job has run since: the GPU cannot remember these pages, whatever the SMMU answers */
++			if (n) {
++				(void)gpu_vm_unmap(&c->vm, va, n);
++			}
++			va = 0;
++		}
++	}
++	cepheus_gpu_lock(false);
++	return va;
++}
++
++void *
++cepheus_gpu_buffer_unmap(struct gpu_client *c, uint64_t va)
++{
++	void *owner = NULL;
++	cepheus_gpu_lock(true);
++	for (uint32_t i = 0; va && i < CLIENT_BUFFERS; ++i) {
++		if (c->buf[i].va == va) {
++			if (gpu_vm_unmap(&c->vm, va, c->buf[i].pages)) {
++				owner = c->buf[i].owner;
++				c->pages -= c->buf[i].pages;
++				bzero(&c->buf[i], sizeof(c->buf[i]));
++			}
++			break;
++		}
++	}
++	cepheus_gpu_lock(false);
++	return owner;
++}
++
++enum gpu_job_result
++cepheus_gpu_submit(struct gpu_client *c, uint64_t va, uint32_t words)
++{
++	enum gpu_job_result r = GPU_JOB_LOST;
++	if ((va & 3) || va < VM_START || va >= VM_END || !words || words > 0xfffff) {
++		return GPU_JOB_FAULT;
++	}
++	const uint32_t pkt[4] = { 0x70bf8003, (uint32_t)va, (uint32_t)(va >> 32), words };                              /* CP_INDIRECT_BUFFER */
++	cepheus_gpu_lock(true);
++	if (cepheus_gpu_ready() && !c->vm.stuck) {
++		r = cepheus_gpu_job(c->vm.root, c->vm.asid, pkt, 4);
++	}
++	cepheus_gpu_lock(false);
++	return r;
++}
++
++/* No other call may be using c. What the SMMU does not confirm is never released. */
++void
++cepheus_gpu_close(struct gpu_client *c, void (*release)(void *owner))
++{
++	uint32_t lost = 0;
++	for (uint32_t i = 0; i < CLIENT_BUFFERS; ++i) {
++		const uint32_t pages = c->buf[i].pages;
++		if (c->buf[i].va) {
++			void *owner = cepheus_gpu_buffer_unmap(c, c->buf[i].va);
++			if (owner) {
++				release(owner);
++			} else {
++				lost += pages;
++			}
++		}
++	}
++	cepheus_gpu_lock(true);
++	const bool ok = gpu_vm_destroy(&c->vm);
++	cepheus_gpu_lock(false);
++	if (ok) {
++		kfree_type(struct gpu_client, c);
++	} else {
++		printf("CEPHEUS GPU: cierre sin confirmar: %u paginas quedan reservadas\n", lost);
++	}
++}
+ #endif /* ARM64_BOARD_CONFIG_CEPHEUS */
+diff --git a/bsd/dev/cepheus_gpu_vm.h b/bsd/dev/cepheus_gpu_vm.h
+index 1d0fff1..b938578 100644
+--- a/bsd/dev/cepheus_gpu_vm.h
++++ b/bsd/dev/cepheus_gpu_vm.h
+@@ -1,21 +1,44 @@
+ /*
+  * D4: one GPU address space per process. cepheus_gpu_vm.c owns the page tables; cepheus_gpu.c owns the registers and the jobs.
++ * D5: a process opens the GPU through iokit/Kernel/arm/NabuMetal.cpp, which only calls the last block of this file.
+  * Sources: ARMv8-A long descriptors and SMMUv2 (ARM documents), Mesa's adreno_pm4.xml (MIT) for the packets, and what D1 to D3 measured.
+  */
+ #ifndef CEPHEUS_GPU_VM_H
+ #define CEPHEUS_GPU_VM_H
+ 
++#ifdef __cplusplus
++extern "C" {
++#endif
++
+ enum gpu_job_result {
+ 	GPU_JOB_OK, GPU_JOB_FAULT,              /* the job touched memory that is not its own; the GPU goes on */
+ 	GPU_JOB_LOST,                           /* the GPU had to be reset, or is stopped */
+ };
+ 
+-/* cepheus_gpu.c. Only the console thread may call these for now. */
++/* cepheus_gpu.c. The caller holds the lock. */
++bool cepheus_gpu_ready(void);
+ uint64_t cepheus_gpu_kernel_entry(void);        /* L1 entry 0 of the kernel's table: firmware, ring and fence, the same in every table; 0: GPU off */
+ bool cepheus_gpu_forget(uint32_t asid);         /* drops the translations that the SMMU remembers; false: it did not confirm */
++uint32_t cepheus_gpu_next_fence(uint64_t *va);  /* what the next job will write when it ends, and where */
+ enum gpu_job_result cepheus_gpu_job(uint64_t root, uint32_t asid, const uint32_t *pkt, uint32_t n);
+ 
+ /* cepheus_gpu_vm.c */
+ void cepheus_gpu_vm_test(uint32_t rounds);
++void cepheus_gpu_ib_test(void);
++
++/* D5: one client per process that opens the GPU. These take the lock. owner is what keeps the pages alive. */
++struct gpu_client;
++void cepheus_gpu_lock(bool take);
++struct gpu_client *cepheus_gpu_open(void);              /* NULL: GPU off, or no room */
++/* Gives an address to pages [0, pages) of owner; page() tells where they are. 0: no room, and owner is not used. */
++uint64_t cepheus_gpu_buffer_map(struct gpu_client *c, void *owner, uint32_t pages, ppnum_t (*page)(void *owner, uint32_t i));
++/* The owner of the buffer, that may now be released; NULL: there is no such buffer, or the GPU might still reach it */
++void *cepheus_gpu_buffer_unmap(struct gpu_client *c, uint64_t va);
++enum gpu_job_result cepheus_gpu_submit(struct gpu_client *c, uint64_t va, uint32_t words);     /* waits for the end */
++void cepheus_gpu_close(struct gpu_client *c, void (*release)(void *owner));
++
++#ifdef __cplusplus
++}
++#endif
+ 
+ #endif
+diff --git a/iokit/Kernel/arm/NabuMetal.cpp b/iokit/Kernel/arm/NabuMetal.cpp
+index 321910e..9b298bd 100644
+--- a/iokit/Kernel/arm/NabuMetal.cpp
++++ b/iokit/Kernel/arm/NabuMetal.cpp
+@@ -7,18 +7,24 @@
+  * boot-arg cepheusmetal: 0 (default) nothing; 1 the service alone: Metal finds no plugin and the CPU keeps drawing; 2 also the
+  * name of the plugin, which Metal loads from /System/Library/Extensions/<MetalPluginName>.bundle. Here it is in the volume that
+  * bsd_init mounts on /Developer, so the root volume is not touched.
++ * boot-arg cepheusuc=1: processes can also open the GPU (D5).
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+ #if defined(CEPHEUS)
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOUserClient.h>
+ #include <pexpert/pexpert.h>
+ 
++#include "../../../bsd/dev/cepheus_gpu_vm.h"      /* bsd/dev is not in the include path of iokit */
++
+ class IOAcceleratorES : public IOService {
+ 	OSDeclareDefaultStructors(IOAcceleratorES);
+ public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn newUserClient(task_t task, void *securityID, UInt32 type, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+ };
+ 
+ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+@@ -39,4 +45,192 @@ IOAcceleratorES::start(IOService *provider)
+ 	IOLog("CEPHEUS METAL: IOAcceleratorES published, plugin %s\n", mode == 2 ? "CepheusMetal" : "none");
+ 	return true;
+ }
++
++/*
++ * D5: the connection of one process. Selectors, with 64 bit scalars:
++ *   0 info    -> version of this interface, chip, bytes per process
++ *   1 new     size -> address for the GPU, address for the process
++ *   2 free    address for the GPU
++ *   3 submit  address for the GPU, words -> 0 done, 1 it touched memory that is not its own, 2 the GPU had to be reset
++ * The memory always comes from the kernel, zeroed: a process cannot name a physical page. It is not cached, for the CPU nor the GPU.
++ */
++#define CEPHEUS_GPU_TYPE        0x43504755      /* 'CPGU' */
++#define CEPHEUS_GPU_BYTES       (256ull << 20)
++
++class CepheusGpuClient : public IOUserClient {
++	OSDeclareDefaultStructors(CepheusGpuClient);
++
++	task_t             fTask;
++	IOLock            *fLock;                       /* fClient: a call may not find it closed half way */
++	struct gpu_client *fClient;
++
++	void close(void);
++	IOReturn create(uint64_t size, uint64_t *out);
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(CepheusGpuClient, IOUserClient);
++
++IOReturn
++IOAcceleratorES::newUserClient(task_t task, void *securityID, UInt32 type, IOUserClient **handler)
++{
++	uint32_t allowed = 0;
++	PE_parse_boot_argn("cepheusuc", &allowed, sizeof(allowed));
++	if (allowed != 1 || type != CEPHEUS_GPU_TYPE) {
++		return kIOReturnUnsupported;
++	}
++	if (!cepheus_gpu_ready()) {
++		return kIOReturnNotReady;
++	}
++	CepheusGpuClient *client = OSTypeAlloc(CepheusGpuClient);
++	if (client == NULL || !client->initWithTask(task, securityID, type)) {
++		OSSafeReleaseNULL(client);
++		return kIOReturnNoMemory;
++	}
++	if (!client->attach(this)) {
++		client->release();
++		return kIOReturnError;
++	}
++	if (!client->start(this)) {
++		client->detach(this);
++		client->release();
++		return kIOReturnError;
++	}
++	*handler = client;
++	return kIOReturnSuccess;
++}
++
++bool
++CepheusGpuClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fTask = owningTask;
++	fLock = IOLockAlloc();
++	fClient = fLock != NULL ? cepheus_gpu_open() : NULL;
++	return fClient != NULL;
++}
++
++/* owner is the mapping in the process, and it holds the memory */
++static ppnum_t
++cepheus_buffer_page(void *owner, uint32_t i)
++{
++	IOByteCount length = 0;
++	return (ppnum_t)atop(((IOMemoryMap *)owner)->getMemoryDescriptor()->getPhysicalSegment((IOByteCount)i * PAGE_SIZE, &length, kIOMemoryMapperNone));
++}
++
++static void
++cepheus_buffer_release(void *owner)
++{
++	((IOMemoryMap *)owner)->release();
++}
++
++void
++CepheusGpuClient::close(void)
++{
++	IOLockLock(fLock);
++	struct gpu_client *c = fClient;
++	fClient = NULL;
++	IOLockUnlock(fLock);
++	if (c != NULL) {
++		cepheus_gpu_close(c, cepheus_buffer_release);
++	}
++}
++
++void
++CepheusGpuClient::free(void)
++{
++	if (fLock != NULL) {
++		close();
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++CepheusGpuClient::clientClose(void)
++{
++	close();
++	terminate();
++	return kIOReturnSuccess;
++}
++
++/* fLock held */
++IOReturn
++CepheusGpuClient::create(uint64_t size, uint64_t *out)
++{
++	if (size == 0 || size > CEPHEUS_GPU_BYTES) {
++		return kIOReturnBadArgument;
++	}
++	size = round_page_64(size);
++	IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache, (vm_size_t)size, PAGE_SIZE);
++	if (memory == NULL) {
++		return kIOReturnNoMemory;
++	}
++	bzero(memory->getBytesNoCopy(), (size_t)size);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	IOMemoryMap *map = memory->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
++	memory->release();                                                      /* the mapping keeps its own reference */
++	if (map == NULL) {
++		return kIOReturnVMError;
++	}
++	const uint64_t va = cepheus_gpu_buffer_map(fClient, map, (uint32_t)(size / PAGE_SIZE), cepheus_buffer_page);
++	if (va == 0) {
++		map->release();
++		return kIOReturnNoSpace;
++	}
++	out[0] = va;
++	out[1] = map->getAddress();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++CepheusGpuClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	static const struct { uint32_t in, out; } shape[] = { { 0, 3 }, { 1, 2 }, { 1, 0 }, { 2, 1 } };
++	if (selector >= sizeof(shape) / sizeof(shape[0])) {
++		return kIOReturnUnsupported;
++	}
++	if (args->scalarInputCount != shape[selector].in || args->scalarOutputCount != shape[selector].out ||
++	    args->structureInputSize != 0 || args->structureOutputSize != 0 || args->structureInputDescriptor != NULL ||
++	    args->structureOutputDescriptor != NULL) {
++		return kIOReturnBadArgument;
++	}
++	const uint64_t *in = args->scalarInput;
++	uint64_t *out = args->scalarOutput;
++	IOReturn result = kIOReturnSuccess;
++	IOLockLock(fLock);
++	if (fClient == NULL) {
++		result = kIOReturnNotOpen;
++	} else if (selector == 0) {
++		out[0] = 1;
++		out[1] = 0x06040000;
++		out[2] = CEPHEUS_GPU_BYTES;
++	} else if (selector == 1) {
++		result = create(in[0], out);
++	} else if (selector == 2) {
++		void *owner = cepheus_gpu_buffer_unmap(fClient, in[0]);
++		if (owner != NULL) {
++			cepheus_buffer_release(owner);
++		} else {
++			result = kIOReturnNotFound;
++		}
++	} else if (in[1] > UINT32_MAX) {
++		result = kIOReturnBadArgument;
++	} else {
++		out[0] = cepheus_gpu_submit(fClient, in[0], (uint32_t)in[1]);
++	}
++	IOLockUnlock(fLock);
++	return result;
++}
+ #endif /* CEPHEUS */
