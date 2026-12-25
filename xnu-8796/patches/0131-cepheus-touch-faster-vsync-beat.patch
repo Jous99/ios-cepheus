@@ -1,0 +1,125 @@
+diff --git a/bsd/dev/cepheus_ts.c b/bsd/dev/cepheus_ts.c
+index 3d00ec0..4c5a697 100644
+--- a/bsd/dev/cepheus_ts.c
++++ b/bsd/dev/cepheus_ts.c
+@@ -393,9 +393,12 @@ ts_msg(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr, b
+ 
+ /*
+  * Bit-banged I2C. The pull-ups are on the board, so a line is released by turning its output off (TLMM function 0,
+- * OE = 0) and driven low by turning the output on with the level latched at 0. About 100 kHz.
++ * OE = 0) and driven low by turning the output on with the level latched at 0. The lines rise in under 1 us (measured),
++ * so polling uses 2 us (under 250 kHz; the bus allows 400). Start-up, and polling after a read error, use the slow 10 us.
+  */
+-static unsigned ts_bb_us = 10u;            /* half bit, microseconds (console command "us") */
++#define TS_BB_SLOW      10u
++#define TS_BB_FAST      2u
++static unsigned ts_bb_us = TS_BB_SLOW;     /* half bit, microseconds (console command "us") */
+ #define TS_BB_US        ts_bb_us
+ #define TS_CFG_OE       0x200u
+ 
+@@ -1189,8 +1192,10 @@ ts_thread(void *arg, wait_result_t result)
+ 	int cerr = ts_scan_on();
+ 	ts_rescan = false;
+ 	printf("CEPHEUS TS: scan mode on err=%d; polling\n", cerr);
+-	unsigned ticks = 0, polls = 0, lows = 0, shown = 0;
++	unsigned ticks = 0, polls = 0, lows = 0, shown = 0, reads = 0, told = 0;
++	uint64_t start = 0, busy = 0;
+ 	errors = 0;
++	ts_bb_us = TS_BB_FAST;
+ 	while (!ts.dead) {
+ 		bool irq_low = !(ts_rd(ts_find(122)->va, 4) & 1u);
+ 		++polls;
+@@ -1204,9 +1209,32 @@ ts_thread(void *arg, wait_result_t result)
+ 			ts_rescan = false;
+ 			printf("CEPHEUS TS: the IC reset (controller ready), scan mode on again: err=%d\n", ts_scan_on());
+ 		}
+-		if (irq_low || ts.active || (++ticks % 50u) == 0) {
++		/* The IRQ line stays low while events wait. Read without it now and then, sooner with a finger on the glass. */
++		if (irq_low || (++ticks % (ts.active ? 15u : 125u)) == 0) {
++			uint32_t before = ts.active;
++			uint64_t t0 = mach_absolute_time();
+ 			int err = ts_drain(false);
++			uint64_t t1 = mach_absolute_time();
++			if (!before) {
++				start = t0;
++				reads = 0;
++				busy = 0;
++			}
++			++reads;
++			busy += t1 - t0;
++			if (before && !ts.active && told < 100) {
++				uint64_t span = 0, each = 0;
++				absolutetime_to_nanoseconds(t1 - start, &span);
++				absolutetime_to_nanoseconds(busy / reads, &each);
++				++told;
++				printf("CEPHEUS TS: touch of %u ms: %u reads, %u us each\n", (unsigned)(span / NSEC_PER_MSEC), reads,
++				    (unsigned)(each / NSEC_PER_USEC));
++			}
+ 			if (err) {
++				if (ts_bb_us < TS_BB_SLOW) {
++					ts_bb_us = TS_BB_SLOW;
++					printf("CEPHEUS TS: read error at the fast speed, back to %u us\n", ts_bb_us);
++				}
+ 				if ((errors++ % 200u) == 0) {
+ 					printf("CEPHEUS TS: read err=%d irq=%#x\n", err, ts.irq_status);
+ 				}
+@@ -1214,7 +1242,7 @@ ts_thread(void *arg, wait_result_t result)
+ 				errors = 0;
+ 			}
+ 		}
+-		ts_wait(10);
++		ts_wait(ts.active ? 2 : 4);
+ 	}
+ 	ts_report(0, ts.x, ts.y);
+ out:
+diff --git a/iokit/Kernel/arm/NabuFramebuffer.cpp b/iokit/Kernel/arm/NabuFramebuffer.cpp
+index ae1163f..522f98a 100644
+--- a/iokit/Kernel/arm/NabuFramebuffer.cpp
++++ b/iokit/Kernel/arm/NabuFramebuffer.cpp
+@@ -124,6 +124,8 @@ public:
+ 	} fStat;
+ 	uint64_t      fStatNext, fLastSwap, fBeginTime;
+ 	void statTick(uint64_t now);
++	uint64_t      fNextVsync;
++	void nextVsync(IOTimerEventSource *timer);
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+@@ -214,6 +216,19 @@ AppleCLCD::start(IOService *provider)
+ 	return true;
+ }
+ 
++/* Keep the 60 Hz beat: counting from the end of the copy would add its time to every tick. Late by a tick: start again. */
++void
++AppleCLCD::nextVsync(IOTimerEventSource *timer)
++{
++	uint64_t now = mach_absolute_time(), period = 0;
++	nanoseconds_to_absolutetime(CEPHEUS_FB_VSYNC_US * NSEC_PER_USEC, &period);
++	fNextVsync += period;
++	if (fNextVsync <= now) {
++		fNextVsync = now + period;
++	}
++	timer->wakeAtTime(fNextVsync);
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+@@ -247,7 +262,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 				}
+ 			}
+ 		}
+-		sender->setTimeoutUS(CEPHEUS_FB_VSYNC_US);
++		fb->nextVsync(sender);
+ 		return;
+ 	}
+ 	fb->statTick(now);
+@@ -274,7 +289,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		}
+ 		IOLockUnlock(fb->fLock);
+ 	}
+-	sender->setTimeoutUS(CEPHEUS_FB_VSYNC_US);
++	fb->nextVsync(sender);
+ }
+ 
+ static uint32_t
