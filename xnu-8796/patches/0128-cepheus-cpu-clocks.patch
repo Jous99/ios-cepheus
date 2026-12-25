@@ -1,0 +1,259 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index ed4a78f..fd499c4 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -115,6 +115,7 @@ bsd/dev/cepheus_touchprobe.c			standard
+ bsd/dev/cepheus_ts.c			standard
+ bsd/dev/cepheus_gpu.c			standard
+ bsd/dev/cepheus_gpu_vm.c			standard
++bsd/dev/cepheus_cpu.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/cepheus_cpu.c b/bsd/dev/cepheus_cpu.c
+new file mode 100644
+index 0000000..992c03f
+--- /dev/null
++++ b/bsd/dev/cepheus_cpu.c
+@@ -0,0 +1,200 @@
++/*
++ * CPU clocks of the SM8150: how fast each core really runs, and (opt-in) a higher step.
++ *
++ * Each cluster has a hardware block (OSM) with a table of steps, filled in by the firmware. The block moves the voltage and
++ * the clock by itself; software only writes the number of the step. Nothing in XNU does that on this phone, so every
++ * cluster stays at the step the boot loader left. Addresses and fields are those of the public SM8150 device tree and
++ * register descriptions: one row every 32 bytes, up to 40; the first word has the source (31:30, 0 = the fixed 300 MHz
++ * clock), the core count (18:16, 1 = boost, only for one active core) and the multiplier of 19.2 MHz (7:0).
++ *
++ * Boot-arg cepheuscpumhz=N: 0 (default) only reads and measures, one minute after boot. Otherwise every cluster goes to its
++ * highest step that is not a boost and does not pass N MHz; a cluster already above that is left alone.
++ * From the PC, UDP port 5141: "c" measures again, "c N" does the same as the boot-arg.
++ */
++#if defined(ARM64_BOARD_CONFIG_CEPHEUS)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern int hz;
++/* osfmk/kern/processor.h and sched_prim.h, not exported to the BSD layer */
++extern struct processor *cpu_to_processor(int cpu);
++extern struct processor *thread_bind(struct processor *processor);
++extern unsigned int processor_count;
++void cepheus_cpu_init(void);
++void cepheus_cpu_console(const char *line);
++
++#define OSM_ENABLE      0x000u
++#define OSM_LUT         0x110u
++#define OSM_STEP        0x920u
++#define OSM_ROW         32u
++#define OSM_ROWS        40u
++#define OSM_SIZE        0x1400u
++#define CPU_MHZ_MIN     300u
++#define CPU_MHZ_MAX     3000u
++
++static struct {
++	const char *name;
++	uint32_t pa;
++	vm_offset_t va;
++} osm[] = {
++	{ "cpu0-3", 0x18323000u, 0 },
++	{ "cpu4-6", 0x18325800u, 0 },
++	{ "cpu7", 0x18327800u, 0 },
++	{ "L3", 0x18321000u, 0 },
++};
++#define OSM_COUNT (sizeof(osm) / sizeof(osm[0]))
++
++static uint32_t
++osm_rd(unsigned d, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(osm[d].va + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++/* Tenths of a MHz, so that two steps never look the same. */
++static uint32_t
++osm_row_mhz10(uint32_t row)
++{
++	return (row >> 30) ? (row & 0xffu) * 192u : 3000u;
++}
++
++/* Print one block and, if limit is not 0, raise it. */
++static void
++osm_block(unsigned d, uint32_t limit)
++{
++	if (!osm[d].va) {
++		osm[d].va = ml_io_map(osm[d].pa, OSM_SIZE);
++	}
++	if (!osm[d].va || !(osm_rd(d, OSM_ENABLE) & 1u)) {
++		printf("CEPHEUS CPU: %s: clock block not enabled, left alone\n", osm[d].name);
++		return;
++	}
++	uint32_t now = osm_rd(d, OSM_STEP), rows = 0, best = 0, last = 0, now10 = 0, best10 = 0, top10 = 0;
++	for (uint32_t i = 0; i < OSM_ROWS; ++i) {
++		uint32_t row = osm_rd(d, OSM_LUT + i * OSM_ROW);
++		uint32_t f = osm_row_mhz10(row);
++		if (i && f <= last) {
++			break;                  /* the table repeats its last step up to the end */
++		}
++		last = f;
++		++rows;
++		if (i == now) {
++			now10 = f;
++		}
++		if (d < 3 && ((row >> 16) & 7u) == 1u) {
++			continue;               /* boost */
++		}
++		top10 = f;
++		if (f <= limit * 10u) {
++			best = i;
++			best10 = f;
++		}
++	}
++	printf("CEPHEUS CPU: %s: %u steps, now step %u (%u MHz), highest %u MHz\n", osm[d].name, rows, now, now10 / 10u,
++	    top10 / 10u);
++	if (!limit || rows < 2 || now >= rows || best10 <= now10) {
++		return;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(osm[d].va + OSM_STEP) = best;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	delay(1000);
++	printf("CEPHEUS CPU: %s: step %u asked (%u MHz), reads back %u\n", osm[d].name, best, best10 / 10u, osm_rd(d, OSM_STEP));
++}
++
++/* MHz of the core this runs on: a chain of additions takes one cycle each. The best of 8 runs, so an interrupt does not count. */
++static uint32_t
++cpu_measure(void)
++{
++	uint64_t best = ~0ull;
++	for (unsigned run = 0; run < 8; ++run) {
++		uint64_t n = 2000, x = 0, t0, t1;
++		__asm__ volatile (
++			"isb\n mrs %[t0], CNTVCT_EL0\n"
++			"1:\n"
++			".rept 64\n add %[x], %[x], #1\n .endr\n"
++			"subs %[n], %[n], #1\n b.ne 1b\n"
++			"isb\n mrs %[t1], CNTVCT_EL0\n"
++			: [t0] "=&r" (t0), [t1] "=&r" (t1), [n] "+&r" (n), [x] "+&r" (x) : : "cc");
++		if (t1 - t0 < best) {
++			best = t1 - t0;
++		}
++	}
++	return best ? (uint32_t)(128000ull * 192ull / 10ull / best) : 0;      /* the counter runs at 19.2 MHz */
++}
++
++static void
++cpu_report(void)
++{
++	for (unsigned i = 0; i < processor_count; ++i) {
++		struct processor *p = cpu_to_processor((int)i);
++		if (!p) {
++			continue;
++		}
++		(void)thread_bind(p);
++		(void)thread_block(THREAD_CONTINUE_NULL);
++		uint32_t mhz = cpu_measure();
++		uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1"), midr = __builtin_arm_rsr64("MIDR_EL1");
++		printf("CEPHEUS CPU: cpu%u core %u part %#x measured %u MHz\n", i, (unsigned)(mpidr >> 8) & 0xffu,
++		    (unsigned)(midr >> 4) & 0xfffu, mhz);
++	}
++	(void)thread_bind(NULL);
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++cpu_run(uint32_t limit)
++{
++	if (limit && (limit < CPU_MHZ_MIN || limit > CPU_MHZ_MAX)) {
++		printf("CEPHEUS CPU: %u MHz is outside %u-%u, nothing changed\n", limit, CPU_MHZ_MIN, CPU_MHZ_MAX);
++		limit = 0;
++	}
++	printf("CEPHEUS CPU: %u cores in use\n", processor_count);
++	cpu_report();
++	for (unsigned d = 0; d < OSM_COUNT; ++d) {
++		osm_block(d, limit);
++	}
++	if (limit) {
++		cpu_report();
++	}
++}
++
++void
++cepheus_cpu_console(const char *line)
++{
++	uint32_t limit = 0;
++	while (*line == ' ') {
++		++line;
++	}
++	while (*line >= '0' && *line <= '9' && limit <= CPU_MHZ_MAX) {
++		limit = limit * 10u + (uint32_t)(*line++ - '0');
++	}
++	cpu_run(limit);
++}
++
++static void
++cpu_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static int chan;
++	uint32_t limit = 0;
++	PE_parse_boot_argn("cepheuscpumhz", &limit, sizeof(limit));
++	(void)tsleep(&chan, PZERO, "cepheuscpu", 60 * hz);
++	cpu_run(limit);
++}
++
++void
++cepheus_cpu_init(void)
++{
++	thread_t thread;
++	if (kernel_thread_start(cpu_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_CEPHEUS */
+diff --git a/bsd/dev/cepheus_ufs.c b/bsd/dev/cepheus_ufs.c
+index 476ebbe..3847268 100644
+--- a/bsd/dev/cepheus_ufs.c
++++ b/bsd/dev/cepheus_ufs.c
+@@ -55,6 +55,7 @@ extern void cepheus_touch_init(void);
+ extern void cepheus_usb_probe(void);
+ extern void cepheus_touch_probe(void);
+ extern void cepheus_ts_init(void);
++extern void cepheus_cpu_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -668,6 +669,7 @@ cepheus_ufs_init(void)
+ 	cepheus_usb_probe();
+ 	cepheus_touch_probe();
+ 	cepheus_ts_init();
++	cepheus_cpu_init();
+ #endif
+ 	return 0;
+ }
+diff --git a/bsd/dev/cepheus_usb.c b/bsd/dev/cepheus_usb.c
+index 5ad949a..1b3bb85 100644
+--- a/bsd/dev/cepheus_usb.c
++++ b/bsd/dev/cepheus_usb.c
+@@ -877,6 +877,7 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ extern void cepheus_hid_touch(int finger, int down, int x, int y);
+ extern void cepheus_ts_console(const char *line);
+ extern void cepheus_gpu_console(const char *line);
++extern void cepheus_cpu_console(const char *line);
+ extern void cepheus_gpu_tick(void);
+ 
+ static const char *
+@@ -923,6 +924,8 @@ ud_in_command(const char *line)
+ 		cepheus_ts_console(line + 2);          /* touch IC debug console (cepheus_ts.c) */
+ 	} else if (line[0] == 'g' && line[1] == ' ') {
+ 		cepheus_gpu_console(line + 2);         /* Adreno 640 bring-up console (cepheus_gpu.c) */
++	} else if (line[0] == 'c' && (line[1] == ' ' || line[1] == '\0')) {
++		cepheus_cpu_console(line + 1);         /* CPU clocks (cepheus_cpu.c) */
+ 	}
+ }
+ 
