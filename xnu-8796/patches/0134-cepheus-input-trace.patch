@@ -1,0 +1,593 @@
+diff --git a/bsd/dev/cepheus_sample.c b/bsd/dev/cepheus_sample.c
+index 26fb0dd..76a9a53 100644
+--- a/bsd/dev/cepheus_sample.c
++++ b/bsd/dev/cepheus_sample.c
+@@ -20,6 +20,7 @@
+ #include <kern/clock.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
++#include <kern/sched_prim.h>
+ #include <pexpert/pexpert.h>
+ 
+ extern task_t proc_task(proc_t);
+@@ -91,20 +92,24 @@ cepheus_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ #define CEPHEUS_TOP_LINES       6
+ #define CEPHEUS_TOP_SECS        10
+ 
+-static struct cepheus_top {
++struct cepheus_top {
+ 	int pid;
+ 	bool seen;
+ 	uint64_t total;
+-} cepheus_tops[CEPHEUS_TOP_PROCS];
+-static struct {
+-	int pid;
+-	uint64_t used;
+-} cepheus_best[CEPHEUS_TOP_LINES];
+-static uint64_t cepheus_top_sum;
++};
++static struct cepheus_tally {
++	struct cepheus_top tops[CEPHEUS_TOP_PROCS];
++	struct {
++		int pid;
++		uint64_t used;
++	} best[CEPHEUS_TOP_LINES];
++	uint64_t sum, last;
++} cepheus_every, cepheus_window;        /* every 10 s; from a touch or key to the end of its trace */
+ 
+ static int
+-cepheus_top_proc(proc_t p, __unused void *arg)
++cepheus_top_proc(proc_t p, void *arg)
+ {
++	struct cepheus_tally *t = (struct cepheus_tally *)arg;
+ 	struct proc_taskinfo info;
+ 	struct cepheus_top *slot = NULL, *empty = NULL;
+ 	int pid = proc_pid(p);
+@@ -116,10 +121,10 @@ cepheus_top_proc(proc_t p, __unused void *arg)
+ 	fill_taskprocinfo(task, (struct proc_taskinfo_internal *)&info);
+ 	uint64_t total = info.pti_total_user + info.pti_total_system;
+ 	for (int i = 0; i < CEPHEUS_TOP_PROCS && !slot; i++) {
+-		if (cepheus_tops[i].pid == pid) {
+-			slot = &cepheus_tops[i];
+-		} else if (!empty && cepheus_tops[i].pid == 0) {
+-			empty = &cepheus_tops[i];
++		if (t->tops[i].pid == pid) {
++			slot = &t->tops[i];
++		} else if (!empty && t->tops[i].pid == 0) {
++			empty = &t->tops[i];
+ 		}
+ 	}
+ 	uint64_t used = slot && total >= slot->total ? total - slot->total : total;
+@@ -130,14 +135,14 @@ cepheus_top_proc(proc_t p, __unused void *arg)
+ 	slot->pid = pid;
+ 	slot->total = total;
+ 	slot->seen = true;
+-	cepheus_top_sum += used;
++	t->sum += used;
+ 	for (int i = 0; i < CEPHEUS_TOP_LINES; i++) {
+-		if (used > cepheus_best[i].used) {
++		if (used > t->best[i].used) {
+ 			for (int j = CEPHEUS_TOP_LINES - 1; j > i; j--) {
+-				cepheus_best[j] = cepheus_best[j - 1];
++				t->best[j] = t->best[j - 1];
+ 			}
+-			cepheus_best[i].pid = pid;
+-			cepheus_best[i].used = used;
++			t->best[i].pid = pid;
++			t->best[i].used = used;
+ 			break;
+ 		}
+ 	}
+@@ -150,37 +155,321 @@ cepheus_top_percent(uint64_t ticks, uint64_t span)
+ 	return span ? (unsigned)(ticks * 100 / span) : 0;
+ }
+ 
++/* Count since the last call with the same tally; what = NULL only starts it. */
++static void
++cepheus_top_print(struct cepheus_tally *t, const char *what)
++{
++	uint64_t now = mach_absolute_time();
++	bzero(t->best, sizeof(t->best));
++	t->sum = 0;
++	proc_iterate(PROC_ALLPROCLIST, cepheus_top_proc, t, NULL, NULL);
++	for (int i = 0; i < CEPHEUS_TOP_PROCS; i++) {
++		if (!t->tops[i].seen) {
++			t->tops[i].pid = 0;
++		}
++		t->tops[i].seen = false;
++	}
++	if (what && t->last) {
++		char line[256];
++		int n = 0;
++		for (int i = 0; i < CEPHEUS_TOP_LINES && t->best[i].used; i++) {
++			char name[32];
++			proc_name(t->best[i].pid, name, sizeof(name));
++			n += scnprintf(line + n, sizeof(line) - (size_t)n, " %s %u", name,
++			    cepheus_top_percent(t->best[i].used, now - t->last));
++		}
++		line[n] = 0;
++		printf("CEPHEUS %s: all %u%% of 800:%s\n", what, cepheus_top_percent(t->sum, now - t->last), line);
++	}
++	t->last = now;
++}
++
+ static void
+ cepheus_top_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	static int chan;
+-	uint64_t last = 0;
+ 	(void)tsleep(&chan, PZERO, "cepheustop", 60 * hz);
+ 	for (;;) {
+-		bzero(cepheus_best, sizeof(cepheus_best));
+-		cepheus_top_sum = 0;
+-		uint64_t now = mach_absolute_time();
+-		proc_iterate(PROC_ALLPROCLIST, cepheus_top_proc, NULL, NULL, NULL);
+-		for (int i = 0; i < CEPHEUS_TOP_PROCS; i++) {
+-			if (!cepheus_tops[i].seen) {
+-				cepheus_tops[i].pid = 0;
++		cepheus_top_print(&cepheus_every, "TOP");
++		(void)tsleep(&chan, PZERO, "cepheustop", CEPHEUS_TOP_SECS * hz);
++	}
++}
++
++/*
++ * Input trace: what SpringBoard and backboardd do after a touch or key that finds the screen still. Every 10 ms, 3 s long (6 s
++ * when the screen was off), it notes the state of each of their threads; at the end it prints, per process, its busiest
++ * threads, the first thread as a line of time, the places where they were seen most, and the marks of the display.
++ * User addresses: subtract the "slide" of the SMP lines of the same boot. Off with boot-arg cepheustrace=0.
++ */
++#define TR_STEP_MS      10
++#define TR_THREADS      64              /* looked at per process */
++#define TR_STACKS       96
++#define TR_PARTS        40              /* of the line of time */
++#define TR_MARKS        160
++#define TR_TRACES       40              /* per boot */
++
++struct cepheus_look {                   /* same as in osfmk/kern/exception.c */
++	uint64_t tid, used, pc, bt[6];
++	uint8_t state;
++	uint8_t core, pri, first;
++};
++extern int cepheus_trace_task(task_t task, struct cepheus_look *out, int max);
++extern void cepheus_trace_input(const char *what, int screen_off);
++extern void cepheus_trace_mark(char what);
++
++struct cepheus_tr {
++	const char *name;
++	int pid, nthreads, nstacks, nparts;
++	struct proc_taskinfo before, after;
++	struct {
++		uint64_t tid, from, to;
++		unsigned big, small, queued, waits;
++		uint8_t first, pri_low, pri_high;
++	} th[TR_THREADS];
++	struct {
++		uint64_t pc, bt[6], tid;
++		unsigned count, idle;
++	} st[TR_STACKS];
++	struct {
++		unsigned ms;
++		uint8_t state;
++		int stack;
++	} part[TR_PARTS];
++};
++static struct cepheus_tr cepheus_trs[2];
++static struct cepheus_look cepheus_looks[TR_THREADS];
++static struct {
++	const char *what;
++	uint64_t start;
++	int off;
++	unsigned on;                    /* 0 idle, 1 asked, 2 at work */
++	unsigned marks;
++	struct {
++		unsigned ms;
++		char what;
++	} mark[TR_MARKS];
++} cepheus_ask;
++
++static unsigned
++tr_ms(uint64_t ticks)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(ticks, &ns);
++	return (unsigned)(ns / NSEC_PER_MSEC);
++}
++
++/* From the input drivers. */
++void
++cepheus_trace_input(const char *what, int screen_off)
++{
++	if (__c11_atomic_load((_Atomic unsigned *)&cepheus_ask.on, __ATOMIC_ACQUIRE) == 0) {
++		cepheus_ask.what = what;
++		cepheus_ask.off = screen_off;
++		cepheus_ask.start = mach_absolute_time();
++		cepheus_ask.marks = 0;
++		__c11_atomic_store((_Atomic unsigned *)&cepheus_ask.on, 1u, __ATOMIC_RELEASE);
++		wakeup(&cepheus_ask);
++	}
++}
++
++/* From the display: b an image is about to be handed over, n a new one is on the panel, r a repeated one, + on, - off. */
++void
++cepheus_trace_mark(char what)
++{
++	if (__c11_atomic_load((_Atomic unsigned *)&cepheus_ask.on, __ATOMIC_ACQUIRE) != 0) {
++		unsigned i = __c11_atomic_fetch_add((_Atomic unsigned *)&cepheus_ask.marks, 1u, __ATOMIC_RELAXED);
++		if (i < TR_MARKS) {
++			cepheus_ask.mark[i].ms = tr_ms(mach_absolute_time() - cepheus_ask.start);
++			cepheus_ask.mark[i].what = what;
++		}
++	}
++}
++
++static int
++tr_find(proc_t p, __unused void *arg)
++{
++	char name[32];
++	proc_name(proc_pid(p), name, sizeof(name));
++	for (int i = 0; i < 2; i++) {
++		if (!strcmp(name, cepheus_trs[i].name)) {
++			cepheus_trs[i].pid = proc_pid(p);
++		}
++	}
++	return PROC_RETURNED;
++}
++
++static int
++tr_stack(struct cepheus_tr *t, const struct cepheus_look *l)
++{
++	int i;
++	for (i = 0; i < t->nstacks; i++) {
++		if (t->st[i].pc == l->pc && t->st[i].tid == l->tid && !memcmp(t->st[i].bt, l->bt, sizeof(l->bt))) {
++			break;
++		}
++	}
++	if (i == TR_STACKS) {
++		return -1;
++	}
++	if (i == t->nstacks) {
++		t->nstacks++;
++		t->st[i].pc = l->pc;
++		t->st[i].tid = l->tid;
++		memcpy(t->st[i].bt, l->bt, sizeof(l->bt));
++	}
++	if (l->state) {
++		t->st[i].count++;
++	} else {
++		t->st[i].idle++;
++	}
++	return i;
++}
++
++static void
++tr_look(struct cepheus_tr *t, unsigned ms)
++{
++	proc_t p = proc_find(t->pid);
++	if (!p) {
++		return;
++	}
++	task_t task = proc_task(p);
++	int n = task != TASK_NULL ? cepheus_trace_task(task, cepheus_looks, TR_THREADS) : 0;
++	if (task != TASK_NULL) {
++		fill_taskprocinfo(task, (struct proc_taskinfo_internal *)&t->after);
++		if (!t->before.pti_total_user && !t->before.pti_total_system) {
++			t->before = t->after;
++		}
++	}
++	proc_rele(p);
++	for (int k = 0; k < n; k++) {
++		const struct cepheus_look *l = &cepheus_looks[k];
++		int i = 0;
++		while (i < t->nthreads && t->th[i].tid != l->tid) {
++			i++;
++		}
++		if (i == TR_THREADS) {
++			continue;
++		}
++		if (i == t->nthreads) {
++			t->nthreads++;
++			t->th[i].tid = l->tid;
++			t->th[i].from = l->used;
++			t->th[i].first = l->first;
++			t->th[i].pri_low = 255;
++		}
++		t->th[i].to = l->used;
++		t->th[i].pri_low = MIN(t->th[i].pri_low, l->pri);
++		t->th[i].pri_high = MAX(t->th[i].pri_high, l->pri);
++		if (l->state == 2) {
++			t->th[i].big += l->core >= 4;
++			t->th[i].small += l->core < 4;
++		} else if (l->state == 1) {
++			t->th[i].queued++;
++		} else {
++			t->th[i].waits++;
++		}
++		int stack = l->state || l->first ? tr_stack(t, l) : -1;
++		if (l->first && t->nparts < TR_PARTS && (!t->nparts || t->part[t->nparts - 1].state != l->state ||
++		    (l->state == 0 && t->part[t->nparts - 1].stack != stack))) {
++			t->part[t->nparts].ms = ms;
++			t->part[t->nparts].state = l->state;
++			t->part[t->nparts++].stack = stack;
++		}
++	}
++}
++
++static void
++tr_print(struct cepheus_tr *t)
++{
++	char line[400];
++	int n = 0;
++	printf("CEPHEUS TRACE: %s: %d threads, page faults %d, read from disk %d, system calls %d, messages out %d\n", t->name,
++	    t->nthreads, t->after.pti_faults - t->before.pti_faults, t->after.pti_pageins - t->before.pti_pageins,
++	    t->after.pti_syscalls_unix - t->before.pti_syscalls_unix + t->after.pti_syscalls_mach - t->before.pti_syscalls_mach,
++	    t->after.pti_messages_sent - t->before.pti_messages_sent);
++	for (int left = 6; left > 0; left--) {
++		int best = -1;
++		for (int i = 0; i < t->nthreads; i++) {
++			if (t->th[i].tid && (best < 0 || t->th[i].to - t->th[i].from > t->th[best].to - t->th[best].from)) {
++				best = i;
+ 			}
+-			cepheus_tops[i].seen = false;
+-		}
+-		if (last) {
+-			char line[256];
+-			int n = 0;
+-			for (int i = 0; i < CEPHEUS_TOP_LINES && cepheus_best[i].used; i++) {
+-				char name[32];
+-				proc_name(cepheus_best[i].pid, name, sizeof(name));
+-				n += scnprintf(line + n, sizeof(line) - (size_t)n, " %s %u", name,
+-				    cepheus_top_percent(cepheus_best[i].used, now - last));
++		}
++		if (best < 0 || t->th[best].to == t->th[best].from) {
++			break;
++		}
++		printf("CEPHEUS TRACE: %s thread %llx%s pri %u-%u: %u ms of cpu; looks: %u big, %u small, %u queued, %u waiting\n",
++		    t->name, t->th[best].tid, t->th[best].first ? " (main)" : "", t->th[best].pri_low, t->th[best].pri_high,
++		    tr_ms(t->th[best].to - t->th[best].from), t->th[best].big, t->th[best].small, t->th[best].queued,
++		    t->th[best].waits);
++		t->th[best].tid = 0;
++	}
++	for (int i = 0; i < t->nparts; i++) {
++		n += scnprintf(line + n, sizeof(line) - (size_t)n, " %u%c%d", t->part[i].ms, "wqR"[t->part[i].state], t->part[i].stack);
++	}
++	line[n] = 0;
++	printf("CEPHEUS TRACE: %s main (ms, w waits q queued R runs, place):%s\n", t->name, line);
++	for (int left = 12; left > 0; left--) {
++		int best = -1;
++		for (int i = 0; i < t->nstacks; i++) {
++			if (t->st[i].count + t->st[i].idle > (best < 0 ? 0 : t->st[best].count + t->st[best].idle)) {
++				best = i;
+ 			}
+-			line[n] = 0;
+-			printf("CEPHEUS TOP: all %u%% of 800:%s\n", cepheus_top_percent(cepheus_top_sum, now - last), line);
+ 		}
+-		last = now;
+-		(void)tsleep(&chan, PZERO, "cepheustop", CEPHEUS_TOP_SECS * hz);
++		if (best < 0) {
++			break;
++		}
++		printf("CEPHEUS TRACE: %s place %d thread %llx: %u busy %u waiting: %llx %llx %llx %llx %llx %llx %llx\n", t->name, best,
++		    t->st[best].tid, t->st[best].count, t->st[best].idle, t->st[best].pc, t->st[best].bt[0], t->st[best].bt[1],
++		    t->st[best].bt[2], t->st[best].bt[3], t->st[best].bt[4], t->st[best].bt[5]);
++		t->st[best].count = t->st[best].idle = 0;
++	}
++}
++
++static void
++cepheus_trace_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static int chan;
++	for (int done = 0; done < TR_TRACES;) {
++		if (__c11_atomic_load((_Atomic unsigned *)&cepheus_ask.on, __ATOMIC_ACQUIRE) == 0) {
++			(void)tsleep(&cepheus_ask, PZERO, "cepheustrace", hz);          /* the timeout covers a lost wakeup */
++			continue;
++		}
++		__c11_atomic_store((_Atomic unsigned *)&cepheus_ask.on, 2u, __ATOMIC_RELEASE);
++		done++;
++		bzero(cepheus_trs, sizeof(cepheus_trs));
++		cepheus_trs[0].name = "SpringBoard";
++		cepheus_trs[1].name = "backboardd";
++		proc_iterate(PROC_ALLPROCLIST, tr_find, NULL, NULL, NULL);
++		cepheus_top_print(&cepheus_window, NULL);
++		unsigned length = cepheus_ask.off ? 6000 : 3000, ms;
++		while ((ms = tr_ms(mach_absolute_time() - cepheus_ask.start)) < length) {
++			tr_look(&cepheus_trs[0], ms);
++			tr_look(&cepheus_trs[1], ms);
++			uint64_t deadline;
++			clock_interval_to_deadline(TR_STEP_MS, NSEC_PER_MSEC, &deadline);
++			(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
++			(void)thread_block(THREAD_CONTINUE_NULL);
++		}
++		printf("CEPHEUS TRACE: === %s, screen %s, %u ms ===\n", cepheus_ask.what, cepheus_ask.off ? "off" : "on", length);
++		cepheus_top_print(&cepheus_window, "TRACE");
++		tr_print(&cepheus_trs[0]);
++		tr_print(&cepheus_trs[1]);
++		char line[400];
++		int n = 0;
++		unsigned marks = MIN(cepheus_ask.marks, TR_MARKS);
++		for (unsigned i = 0; i < marks; i++) {
++			n += scnprintf(line + n, sizeof(line) - (size_t)n, " %u%c", cepheus_ask.mark[i].ms, cepheus_ask.mark[i].what);
++			if (n > (int)sizeof(line) - 16 || i + 1 == marks) {
++				printf("CEPHEUS TRACE: display:%s\n", line);
++				n = 0;
++			}
++		}
++		__c11_atomic_store((_Atomic unsigned *)&cepheus_ask.on, 0u, __ATOMIC_RELEASE);
++	}
++	/* Enough for one boot: "on" stays at 2 so that nobody asks or marks again. */
++	__c11_atomic_store((_Atomic unsigned *)&cepheus_ask.marks, (unsigned)TR_MARKS, __ATOMIC_RELAXED);
++	__c11_atomic_store((_Atomic unsigned *)&cepheus_ask.on, 2u, __ATOMIC_RELEASE);
++	for (;;) {
++		(void)tsleep(&chan, PZERO, "cepheustrace", 3600 * hz);
+ 	}
+ }
+ 
+@@ -188,6 +477,11 @@ void
+ cepheus_sample_start(void)
+ {
+ 	thread_t thread;
++	int trace = 1;
++	PE_parse_boot_argn("cepheustrace", &trace, sizeof(trace));
++	if (trace && kernel_thread_start(cepheus_trace_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ 	if (kernel_thread_start(cepheus_top_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/iokit/Kernel/arm/NabuFramebuffer.cpp b/iokit/Kernel/arm/NabuFramebuffer.cpp
+index a85a1d0..891aed6 100644
+--- a/iokit/Kernel/arm/NabuFramebuffer.cpp
++++ b/iokit/Kernel/arm/NabuFramebuffer.cpp
+@@ -143,6 +143,8 @@ public:
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
+ static AppleCLCD *gCepheusCLCD;
++extern "C" void cepheus_trace_input(const char *what, int screen_off);   /* bsd/dev/cepheus_sample.c */
++extern "C" void cepheus_trace_mark(char what);
+ 
+ class IOMobileFramebufferUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
+@@ -335,13 +337,19 @@ AppleCLCD::input(const char *what, uint64_t when)
+ {
+ 	uint64_t still = 0;
+ 	nanoseconds_to_absolutetime(NSEC_PER_SEC / 3, &still);
++	bool trace = false;
+ 	IOLockLock(fLock);
++	bool off = fPowerOff;
+ 	if (fInput == 0 || when > fInput + 6 * still) {         /* the finger going up does not replace its touch */
+ 		fInput = when > fLastNew + still ? when : 0;
+ 		fInputBegin = 0;
+ 		fInputWhat = what;
++		trace = fInput != 0;
+ 	}
+ 	IOLockUnlock(fLock);
++	if (trace) {
++		cepheus_trace_input(what, off);
++	}
+ }
+ 
+ extern "C" void
+@@ -356,6 +364,7 @@ cepheus_fb_input(const char *what, uint64_t when)
+ void
+ AppleCLCD::shown(uint64_t handed, uint64_t done)
+ {
++	cepheus_trace_mark(fHash == fLastHash ? 'r' : 'n');
+ 	if (fHash == fLastHash) {
+ 		return;
+ 	}
+@@ -629,6 +638,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			fFB->fInputBegin = fFB->fBeginTime;
+ 		}
+ 		IOLockUnlock(fFB->fLock);
++		cepheus_trace_mark('b');
+ 		outCount = 1;
+ 		break;
+ 	case kNabuFBSwapEnd: {
+@@ -682,6 +692,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
+ 			}
+ 			IOLockUnlock(fFB->fLock);
++			cepheus_trace_mark(off ? '-' : '+');
+ 			IOLog("CEPHEUS FB: display %s\n", off ? "off" : "on");
+ 		}
+ 		break;
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 2038ced..7fcd140 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -1040,6 +1040,64 @@ cepheus_sample_task(const char *name, int pid, task_t task)
+ 	task_unlock(task);
+ }
+ 
++/*
++ * One look at the threads of a task, for the input trace (cepheus_sample.c): state, core, priority, time used and, for the first
++ * thread and those that want the processor, where they are in user space. Returns how many were written.
++ */
++#include <kern/recount.h>
++struct cepheus_look {
++	uint64_t tid, used, pc, bt[6];
++	uint8_t state;                  /* 0 waits, 1 wants a core, 2 runs */
++	uint8_t core, pri, first;
++};
++int cepheus_trace_task(task_t task, struct cepheus_look *out, int max);
++
++int
++cepheus_trace_task(task_t task, struct cepheus_look *out, int max)
++{
++	vm_map_t map = get_task_map(task);
++	thread_t thread;
++	int count = 0;
++
++	task_lock(task);
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		if (count == max) {
++			break;
++		}
++		struct cepheus_look *look = &out[count];
++		processor_t core = thread->last_processor;
++		bzero(look, sizeof(*look));
++		look->first = count++ == 0;
++		look->tid = thread->thread_id;
++		look->pri = (uint8_t)thread->sched_pri;
++		look->core = core != PROCESSOR_NULL ? (uint8_t)core->cpu_id : 0xff;
++		if (thread->state & TH_RUN) {
++			look->state = core != PROCESSOR_NULL && core->active_thread == thread ? 2 : 1;
++		}
++		struct recount_times_mach times = recount_thread_times(thread);
++		look->used = times.rtm_user + times.rtm_system;
++		arm_saved_state_t *ss = find_user_regs(thread);
++		if ((!look->first && look->state == 0) || ss == NULL || !is_saved_state64(ss)) {
++			continue;
++		}
++		look->pc = get_saved_state_pc(ss);
++		uint64_t fp = get_saved_state_fp(ss);
++		for (unsigned i = 0; i < 6 && fp != 0 && (fp & 7) == 0; i++) {
++			uint64_t frame[2];
++			if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
++				break;
++			}
++			look->bt[i] = frame[1];
++			if (frame[0] <= fp) {
++				break;
++			}
++			fp = frame[0];
++		}
++	}
++	task_unlock(task);
++	return count;
++}
++
+ #endif /* ARM64_BOARD_CONFIG_CEPHEUS */
+ 
+ kern_return_t
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 040e396..b1c464f 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5024,8 +5024,8 @@ choose_next_pset(
+ #if defined(ARM64_BOARD_CONFIG_CEPHEUS)
+ /*
+  * SM8150: cpu0-3 are small cores and cpu4-7 big ones, but there is one processor set, whose search takes the idle core with
+- * the lowest number: always a small one. While this is on, user threads from user-initiated priority up look for an idle
+- * big core first and the rest (daemons, kernel threads) for a small one. With none of its kind idle, the normal search
++ * the lowest number: always a small one. While this is on, threads of processes from user-initiated priority up (real time too:
++ * the ones that draw) look for an idle big core first and the rest (daemons, kernel threads) for a small one. With none of its kind idle, the normal search
+  * decides. Boot-arg cepheusbig=0 or the USB console command "c big 0" turns it off.
+  */
+ #define CEPHEUS_BIG_CORES       0xf0ull
+@@ -5035,10 +5035,13 @@ int cepheus_big_first = 1;
+ static processor_t
+ cepheus_choose_idle(processor_set_t pset, processor_t hint, thread_t thread)
+ {
+-	if (!cepheus_big_first || pset->cpu_set_low != 0 || thread->sched_pri >= BASEPRI_RTQUEUES) {
++	if (!cepheus_big_first || pset->cpu_set_low != 0) {
++		return PROCESSOR_NULL;
++	}
++	bool big = thread->sched_pri >= BASEPRI_USER_INITIATED && get_threadtask(thread) != kernel_task;
++	if (!big && thread->sched_pri >= BASEPRI_RTQUEUES) {
+ 		return PROCESSOR_NULL;
+ 	}
+-	bool big = thread->sched_pri >= BASEPRI_USER_INITIATED && thread->sched_pri <= MAXPRI_USER;
+ 	uint64_t idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->primary_map & pset->recommended_bitmask &
+ 	    (big ? CEPHEUS_BIG_CORES : CEPHEUS_SMALL_CORES);
+ 	if (idle == 0) {
