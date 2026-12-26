@@ -1,0 +1,137 @@
+diff --git a/bsd/dev/cepheus_ts.c b/bsd/dev/cepheus_ts.c
+index b9c7f01..0e5fb5d 100644
+--- a/bsd/dev/cepheus_ts.c
++++ b/bsd/dev/cepheus_ts.c
+@@ -54,12 +54,13 @@ void cepheus_ts_init(void);
+ #define TS_CMD_SENSE_ON 0x93u           /* old protocol, does nothing on this IC; see ts_scan_on() */
+ #define TS_EV_NONE      0x00u
+ #define TS_EV_ENTER     0x13u
+-#define TS_EV_LEAVE     0x33u           /* assumed from the 0x13 / 0x23 / 0x33 pattern; not seen yet */
++#define TS_EV_LEAVE     0x33u
+ #define TS_EV_MOTION    0x23u
+ #define TS_EV_ERROR     0xf3u
+ #define TS_EV_READY     0x03u           /* "controller ready", the only event left in the FIFO after a reset */
+ #define TS_EV_SIZE      8u
+-#define TS_BURST        32u             /* four events per read */
++#define TS_EV_LEFT      0x1fu           /* byte 7: how many events wait behind this one */
++#define TS_BATCH        10u             /* events per read, at most */
+ 
+ #define SE_STATUS       0x040u
+ #define SE_MCLK         0x048u
+@@ -834,6 +835,9 @@ ts_se_init(uint32_t level)
+ static void
+ ts_report(uint32_t mask, const int *x, const int *y)
+ {
++	if (ts.stage < 4) {
++		return;
++	}
+ 	for (unsigned id = 0; id < TS_MAX; ++id) {
+ 		uint32_t bit = 1u << id;
+ 		if (mask & bit) {
+@@ -849,11 +853,11 @@ ts_report(uint32_t mask, const int *x, const int *y)
+ 	ts.active = mask;
+ }
+ 
+-/* One 8-byte event. Touch events: type, finger in the low nibble of byte 1, x and y packed in bytes 2 to 4. */
++/* One 8-byte event. Touch events: type, finger in the high nibble of byte 1 (the low one is the kind of contact), x, y in 2 to 4. */
+ static void
+ ts_parse_event(const uint8_t *ev, uint32_t *mask, int *x, int *y)
+ {
+-	unsigned id = ev[1] & 0x0fu;
++	unsigned id = ev[1] >> 4;
+ 	if ((ev[0] == TS_EV_ENTER || ev[0] == TS_EV_MOTION) && id < TS_MAX) {
+ 		x[id] = (int)((((unsigned)ev[3] & 0x0fu) << 8) | ev[2]);
+ 		y[id] = (int)(((unsigned)ev[4] << 4) | (ev[3] >> 4));
+@@ -873,7 +877,41 @@ ts_scan_on(void)
+ 	return ts_bb_xfer(TS_ADDR, cmd, 3u, NULL, 0);
+ }
+ 
+-/* Empty the event FIFO (0x86, up to four 8-byte events per read). Returns the read error, if any. */
++/*
++ * One touch event into HID. A finger going down or up is reported at once, so a short tap that arrives in one read is not lost,
++ * and the last movement goes before the lift. A finger that goes down twice was lifted in between and that event was missed:
++ * report the lift first, or iOS keeps the old gesture and joins it to the new one.
++ */
++static void
++ts_take_event(const uint8_t *ev, uint32_t *mask, int *x, int *y)
++{
++	static unsigned missed;
++	uint32_t bit = 1u << (ev[1] >> 4);
++	bool enter = ev[0] == TS_EV_ENTER, leave = ev[0] == TS_EV_LEAVE;
++
++	if (enter && (*mask & bit)) {
++		if (++missed <= 50) {
++			printf("CEPHEUS TS: finger %u went down again without a lift (%u so far)\n", ev[1] >> 4, missed);
++		}
++		*mask &= ~bit;
++		ts_report(*mask, x, y);
++	} else if (leave) {
++		ts_report(*mask, x, y);
++	}
++	ts_parse_event(ev, mask, x, y);
++	if (ev[0] == TS_EV_READY) {
++		*mask = 0;                      /* the IC started again: it forgot its fingers */
++	}
++	if (enter || leave || ev[0] == TS_EV_READY) {
++		ts_report(*mask, x, y);
++	}
++}
++
++/*
++ * Empty the event FIFO (0x86). First one event, whose last byte says how many wait behind it, then exactly those. Reading more
++ * than there is loses events: one that arrives during the read (each event takes 2 ms on this bus) lands behind an empty one.
++ * That one was often the lift, which follows the last movement by a few ms. Returns the read error, if any.
++ */
+ static int
+ ts_drain(bool log_all)
+ {
+@@ -886,32 +924,35 @@ ts_drain(bool log_all)
+ 	}
+ 	int err = 0;
+ 	for (unsigned round = 0; round < 8; ++round) {
+-		uint8_t buf[TS_BURST] = { 0 };
+-		err = ts_read(TS_FIFO_READ, buf, sizeof(buf));
+-		if (err) {
++		uint8_t buf[TS_BATCH * TS_EV_SIZE] = { 0 };
++		err = ts_read(TS_FIFO_READ, buf, TS_EV_SIZE);
++		if (err || buf[0] == TS_EV_NONE) {
+ 			break;
+ 		}
+-		unsigned got = 0;
+-		for (unsigned k = 0; k < sizeof(buf); k += TS_EV_SIZE) {
+-			const uint8_t *ev = &buf[k];
++		unsigned left = buf[7] & TS_EV_LEFT;
++		if (left > TS_BATCH - 1) {
++			left = TS_BATCH - 1;
++		}
++		if (left) {
++			err = ts_read(TS_FIFO_READ, buf + TS_EV_SIZE, left * TS_EV_SIZE);       /* an error must not lose the first event */
++		}
++		for (unsigned k = 0; k <= (err ? 0 : left); ++k) {
++			const uint8_t *ev = &buf[k * TS_EV_SIZE];
+ 			if (ev[0] == TS_EV_NONE) {
+-				break;
++				continue;
+ 			}
+-			++got;
+ 			if ((log_all || logged < 40 || ev[0] == TS_EV_ERROR) && logged < 400) {
+ 				printf("CEPHEUS TS: event %02x %02x %02x %02x %02x %02x %02x %02x\n", ev[0], ev[1], ev[2], ev[3], ev[4],
+ 				    ev[5], ev[6], ev[7]);
+ 				++logged;
+ 			}
+-			ts_parse_event(ev, &mask, x, y);
++			ts_take_event(ev, &mask, x, y);
+ 		}
+-		if (got < TS_BURST / TS_EV_SIZE) {
+-			break;                  /* the FIFO is empty */
++		if (err || (ts_rd(ts_find(122)->va, 4) & 1u)) {
++			break;                  /* the interrupt line is high: nothing waits */
+ 		}
+ 	}
+-	if (ts.stage >= 4) {
+-		ts_report(mask, x, y);
+-	}
++	ts_report(mask, x, y);
+ 	return err;
+ }
+ 
