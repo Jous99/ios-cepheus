@@ -1,0 +1,29 @@
+diff --git a/iokit/Kernel/arm/NabuFramebuffer.cpp b/iokit/Kernel/arm/NabuFramebuffer.cpp
+index 8f1ca68..b1a17b0 100644
+--- a/iokit/Kernel/arm/NabuFramebuffer.cpp
++++ b/iokit/Kernel/arm/NabuFramebuffer.cpp
+@@ -39,6 +39,8 @@
+ extern "C" int cepheus_console_muted;     /* osfmk/console/serial_console.c */
+ 
+ #if defined(CEPHEUS)
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeys.h>
+@@ -220,7 +222,14 @@ AppleCLCD::start(IOService *provider)
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	/* a dictionary: VideoToolbox asks it for a key without looking at what it is, and mediaserverd closed with a number here */
++	OSDictionary *alignment = OSDictionary::withCapacity(1);
++	OSNumber *linear = OSNumber::withNumber(64ULL, 32);
++	if (alignment != NULL && linear != NULL && alignment->setObject("PlaneBaseAlignmentLinear", linear)) {
++		setProperty("DisplayPipePlaneBaseAlignment", alignment);
++	}
++	OSSafeReleaseNULL(linear);
++	OSSafeReleaseNULL(alignment);
+ 	registerService();
+ 	gCepheusCLCD = this;
+ 	IOLog("CEPHEUS FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
