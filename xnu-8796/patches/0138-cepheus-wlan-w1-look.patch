@@ -1,0 +1,769 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index fd499c4..c79ca04 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -116,6 +116,7 @@ bsd/dev/cepheus_ts.c			standard
+ bsd/dev/cepheus_gpu.c			standard
+ bsd/dev/cepheus_gpu_vm.c			standard
+ bsd/dev/cepheus_cpu.c			standard
++bsd/dev/cepheus_wlan.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/cepheus_rpmh.c b/bsd/dev/cepheus_rpmh.c
+index 3682720..87b7099 100644
+--- a/bsd/dev/cepheus_rpmh.c
++++ b/bsd/dev/cepheus_rpmh.c
+@@ -205,6 +205,64 @@ rh_lookup(const char *res, uint32_t *address)
+ 	return 0;
+ }
+ 
++/*
++ * What the command database says of one resource (address, kind and, for a shared rail, its levels). Reads only: no request is
++ * made. For the console of cepheus_wlan.c.
++ */
++int cepheus_rpmh_show(const char *res);
++
++int
++cepheus_rpmh_show(const char *res)
++{
++	uint32_t key[2] = {0, 0};
++	int error = ENODEV;
++
++	for (unsigned i = 0; i < 8 && res[i]; ++i) {
++		key[i / 4] |= (uint32_t)(uint8_t)res[i] << (8u * (i % 4));
++	}
++	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++		return EBUSY;
++	}
++	if (!rh_db) {
++		error = rh_map();
++		if (error) {
++			goto out;
++		}
++		error = ENODEV;
++	}
++	for (unsigned i = 0; i < 8; ++i) {
++		uint32_t h = 8u + 16u * i;
++		unsigned slave = rh_db16(h), count = rh_db16(h + 6);
++		uint32_t entries = RH_DB_HEADER + rh_db16(h + 2), aux = RH_DB_HEADER + rh_db16(h + 4);
++		if (!slave) {
++			break;
++		}
++		if ((entries & 3u) || !rh_range(entries, count * RH_DB_ENTRY)) {
++			error = EINVAL;
++			break;
++		}
++		for (unsigned j = 0; j < count; ++j) {
++			uint32_t e = entries + RH_DB_ENTRY * j;
++			if (rh_read(rh_db, e) != key[0] || rh_read(rh_db, e + 4) != key[1]) {
++				continue;
++			}
++			uint32_t len = rh_db16(e + 20), data = aux + rh_db16(e + 22);
++			char line[120];
++			size_t n = 0;
++			line[0] = 0;
++			for (uint32_t k = 0; slave == 3u && !(data & 1u) && rh_range(data, len) && k + 2 <= len && n < sizeof(line) - 8; k += 2) {
++				n += (size_t)snprintf(line + n, sizeof(line) - n, " %u", rh_db16(data + k));
++			}
++			printf("CEPHEUS RPMH: %s: address 0x%x, %s%s%s\n", res, rh_read(rh_db, e + 16),
++			    slave == 3u ? "rail" : slave == RH_VRM ? "regulator" : "bus", n ? ", levels" : "", line);
++			error = 0;
++		}
++	}
++out:
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
++
+ static bool
+ rh_free(unsigned t)
+ {
+diff --git a/bsd/dev/cepheus_ufs.c b/bsd/dev/cepheus_ufs.c
+index 3847268..17cfc88 100644
+--- a/bsd/dev/cepheus_ufs.c
++++ b/bsd/dev/cepheus_ufs.c
+@@ -281,7 +281,7 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
+ static int
+ ufs_write_blocks(uint64_t lba, uint32_t count)
+ {
+-	if (!su.writable || !su.nblocks || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
++	if (!su.writable || su.lun != 0 || !su.nblocks || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
+ 	    lba < su.first_block || lba - su.first_block >= su.nblocks ||
+ 	    count > su.nblocks - (lba - su.first_block) || lba + count - 1 > UINT32_MAX) {
+ 		printf("CEPHEUS UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
+@@ -302,6 +302,42 @@ ufs_sync_cache(void)
+ 	return ufs_scsi(cdb, sizeof(cdb), 0, false);
+ }
+ 
++/*
++ * Blocks of any LUN, only to read (the modem firmware is outside LUN 0). The LUN of the root is back before the lock is
++ * released, and ufs_write_blocks refuses any other one.
++ */
++int cepheus_ufs_read_lun(uint8_t lun, uint64_t block, uint32_t count, void *out);
++
++int
++cepheus_ufs_read_lun(uint8_t lun, uint64_t block, uint32_t count, void *out)
++{
++	static const uint8_t tur[6] = { 0x00 };
++	int error = 0;
++
++	if (!su.ready || lun > 7 || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&cepheus_ufs_lock);
++	uint8_t root = su.lun;
++	su.lun = lun;
++	static uint8_t awake;                   /* LUNs that already gave their first answer, which may be an error */
++	for (int i = 0; !(awake & (1u << lun)) && i < 3; i++) {
++		error = ufs_scsi(tur, sizeof(tur), 0, false);
++		if (!error) {
++			awake |= (uint8_t)(1u << lun);
++		}
++	}
++	if (!error) {
++		error = ufs_read_blocks(block, count);
++	}
++	if (!error) {
++		memcpy(out, (const void *)(su.dma + DMA_BOUNCE), count * UFS_BLOCK);
++	}
++	su.lun = root;
++	lck_mtx_unlock(&cepheus_ufs_lock);
++	return error;
++}
++
+ static int
+ ufs_find_partition(const char *want)
+ {
+diff --git a/bsd/dev/cepheus_usb.c b/bsd/dev/cepheus_usb.c
+index 1b3bb85..7b5b8a4 100644
+--- a/bsd/dev/cepheus_usb.c
++++ b/bsd/dev/cepheus_usb.c
+@@ -878,6 +878,7 @@ extern void cepheus_hid_touch(int finger, int down, int x, int y);
+ extern void cepheus_ts_console(const char *line);
+ extern void cepheus_gpu_console(const char *line);
+ extern void cepheus_cpu_console(const char *line);
++extern void cepheus_wlan_console(const char *line);
+ extern void cepheus_gpu_tick(void);
+ 
+ static const char *
+@@ -926,6 +927,8 @@ ud_in_command(const char *line)
+ 		cepheus_gpu_console(line + 2);         /* Adreno 640 bring-up console (cepheus_gpu.c) */
+ 	} else if (line[0] == 'c' && (line[1] == ' ' || line[1] == '\0')) {
+ 		cepheus_cpu_console(line + 1);         /* CPU clocks (cepheus_cpu.c) */
++	} else if (line[0] == 'w' && line[1] == ' ') {
++		cepheus_wlan_console(line + 2);        /* Wi-Fi, read only for now (cepheus_wlan.c) */
+ 	}
+ }
+ 
+diff --git a/bsd/dev/cepheus_wlan.c b/bsd/dev/cepheus_wlan.c
+new file mode 100644
+index 0000000..23819b4
+--- /dev/null
++++ b/bsd/dev/cepheus_wlan.c
+@@ -0,0 +1,605 @@
++/*
++ * Wi-Fi of the Mi 9 (WCN3990), step W1: look, without touching anything.
++ *
++ * The Wi-Fi firmware runs inside the modem processor. To use it, the kernel has to load the modem from its own partition, give
++ * it power and talk to it through shared memory. This file checks that the pieces are there. It only READS: there is no store
++ * to a register, to shared memory or to the disk in it, and it never reads the contents of modemst1, modemst2, fsg, fsc or
++ * persist (they hold the IMEI and the calibration); of those it prints only where they are.
++ *
++ * From the PC, UDP port 5141, one at a time (the answers go to the live log as "CEPHEUS WLAN:"):
++ *   w parts   the partitions of the modem, in every LUN
++ *   w fw      the files of the modem partition (FAT) that the Wi-Fi needs, and where the modem image wants to be
++ *   w power   the power resources of the modem and of the Wi-Fi, in the command database
++ *   w smem    the shared memory with the modem
++ *   w smmu    who translates the memory accesses of the Wi-Fi
++ * Nothing runs by itself: without a command this file does nothing.
++ *
++ * Layouts: GPT (UEFI), FAT (Microsoft), ELF32; shared memory, SMMU and command database as in the public SM8150 device tree and
++ * register descriptions. Order of the steps learned from ios-flame (github.com/TajSmales/ios-flame, MIT), same chip.
++ */
++#if defined(ARM64_BOARD_CONFIG_CEPHEUS)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <libkern/libkern.h>
++
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++extern int cepheus_ufs_read_lun(uint8_t lun, uint64_t block, uint32_t count, void *out);
++extern int cepheus_rpmh_show(const char *res);
++void cepheus_wlan_console(const char *line);
++
++#define WL_BLOCK        4096u
++#define WL_LUNS         6u
++#define WL_IO           0x7u            /* VM_WIMG_IO */
++
++static uint32_t
++wl_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++static uint32_t
++wl_le16(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8;
++}
++
++/* ---- partitions ---- */
++
++static struct wl_part {
++	const char *name;
++	bool found;
++	uint8_t lun;
++	uint64_t first, blocks;
++} wl_parts[] = {
++	{ "modem", false, 0, 0, 0 },            /* the only one whose contents are read */
++	{ "modemst1", false, 0, 0, 0 },
++	{ "modemst2", false, 0, 0, 0 },
++	{ "fsg", false, 0, 0, 0 },
++	{ "fsc", false, 0, 0, 0 },
++	{ "persist", false, 0, 0, 0 },
++	{ "vendor", false, 0, 0, 0 },
++};
++#define WL_PARTS        (sizeof(wl_parts) / sizeof(wl_parts[0]))
++
++static uint8_t wl_buf[WL_BLOCK];
++
++static void
++wl_gpt_entry(uint8_t lun, const uint8_t *e)
++{
++	char name[37];
++	unsigned c;
++
++	for (c = 0; c < 36; ++c) {
++		uint32_t ch = wl_le16(e + 56 + 2 * c);
++		if (ch == 0 || ch > 0x7e) {
++			break;
++		}
++		name[c] = (char)ch;
++	}
++	name[c] = 0;
++	/* the A/B style names of other phones are not used on this one */
++	for (unsigned i = 0; i < WL_PARTS; ++i) {
++		uint64_t first = wl_le32(e + 32) | (uint64_t)wl_le32(e + 36) << 32;
++		uint64_t last = wl_le32(e + 40) | (uint64_t)wl_le32(e + 44) << 32;
++		if (strcmp(name, wl_parts[i].name) != 0 || wl_parts[i].found || first == 0 || last < first || last > UINT32_MAX) {
++			continue;
++		}
++		wl_parts[i].found = true;
++		wl_parts[i].lun = lun;
++		wl_parts[i].first = first;
++		wl_parts[i].blocks = last - first + 1;
++	}
++}
++
++static void
++wl_find_parts(void)
++{
++	for (unsigned i = 0; i < WL_PARTS; ++i) {
++		wl_parts[i].found = false;
++	}
++	for (uint8_t lun = 0; lun < WL_LUNS; ++lun) {
++		int error = cepheus_ufs_read_lun(lun, 1, 1, wl_buf);
++		if (error || memcmp(wl_buf, "EFI PART", 8) != 0) {
++			printf("CEPHEUS WLAN: LUN %u: no partition table (%d)\n", lun, error);
++			continue;
++		}
++		uint32_t table = wl_le32(wl_buf + 72), n = wl_le32(wl_buf + 80), size = wl_le32(wl_buf + 84);
++		if (size != 128 || n == 0 || n > 256) {
++			printf("CEPHEUS WLAN: LUN %u: odd table, %u entries of %u bytes\n", lun, n, size);
++			continue;
++		}
++		for (uint32_t i = 0; i < n; ++i) {
++			if (i % (WL_BLOCK / 128) == 0 && (error = cepheus_ufs_read_lun(lun, table + i / (WL_BLOCK / 128), 1, wl_buf)) != 0) {
++				printf("CEPHEUS WLAN: LUN %u: error %d in the table\n", lun, error);
++				break;
++			}
++			wl_gpt_entry(lun, wl_buf + (i % (WL_BLOCK / 128)) * 128);
++		}
++	}
++}
++
++static void
++wl_show_parts(void)
++{
++	wl_find_parts();
++	for (unsigned i = 0; i < WL_PARTS; ++i) {
++		const struct wl_part *p = &wl_parts[i];
++		if (p->found) {
++			printf("CEPHEUS WLAN: %s: LUN %u, block 0x%llx, %llu KiB\n", p->name, p->lun, p->first, p->blocks * (WL_BLOCK / 1024));
++		} else {
++			printf("CEPHEUS WLAN: %s: NOT FOUND\n", p->name);
++		}
++	}
++}
++
++/* ---- the FAT volume of the modem partition, read only ---- */
++
++static struct {
++	bool ready, fat32;
++	uint32_t sector, cluster;               /* bytes */
++	uint32_t clusters, root_cluster, root_entries;
++	uint64_t fat, fat_bytes, root, data;    /* bytes from the start of the partition */
++	uint64_t cached;                        /* block in wl_buf, + 1 */
++} fat;
++
++/* Bytes of the modem partition. One block is kept, for the runs of small reads. */
++static int
++wl_modem_read(uint64_t off, void *out, uint32_t len)
++{
++	const struct wl_part *p = &wl_parts[0];
++	uint8_t *o = out;
++
++	if (!p->found || off > p->blocks * WL_BLOCK || len > p->blocks * WL_BLOCK - off) {
++		return EINVAL;
++	}
++	while (len) {
++		uint64_t block = off / WL_BLOCK;
++		uint32_t skip = (uint32_t)(off % WL_BLOCK), n = MIN(len, WL_BLOCK - skip);
++		if (fat.cached != block + 1) {
++			fat.cached = 0;
++			int error = cepheus_ufs_read_lun(p->lun, p->first + block, 1, wl_buf);
++			if (error) {
++				return error;
++			}
++			fat.cached = block + 1;
++		}
++		memcpy(o, wl_buf + skip, n);
++		o += n;
++		off += n;
++		len -= n;
++	}
++	return 0;
++}
++
++static int
++wl_fat_open(void)
++{
++	uint8_t b[64];
++
++	bzero(&fat, sizeof(fat));
++	wl_find_parts();
++	int error = wl_modem_read(0, b, sizeof(b));
++	if (error) {
++		printf("CEPHEUS WLAN: the modem partition cannot be read (%d)\n", error);
++		return error;
++	}
++	uint32_t sector = wl_le16(b + 11), per = b[13], reserved = wl_le16(b + 14), nfat = b[16], roots = wl_le16(b + 17);
++	uint32_t total = wl_le16(b + 19) ? wl_le16(b + 19) : wl_le32(b + 32);
++	uint32_t fatsz = wl_le16(b + 22) ? wl_le16(b + 22) : wl_le32(b + 36);
++	if ((sector != 512 && sector != 1024 && sector != 2048 && sector != 4096) || per == 0 || (per & (per - 1)) || reserved == 0 ||
++	    nfat == 0 || nfat > 2 || fatsz == 0 || total == 0) {
++		printf("CEPHEUS WLAN: the modem partition is not FAT (first bytes %02x %02x %02x, sector %u)\n", b[0], b[1], b[2], sector);
++		return EFTYPE;
++	}
++	uint64_t root_sector = reserved + (uint64_t)nfat * fatsz;
++	uint64_t data_sector = root_sector + (roots * 32 + sector - 1) / sector;
++	if (data_sector >= total || (uint64_t)total * sector > wl_parts[0].blocks * WL_BLOCK) {
++		printf("CEPHEUS WLAN: the FAT volume does not fit in its partition\n");
++		return EFTYPE;
++	}
++	fat.sector = sector;
++	fat.cluster = sector * per;
++	fat.clusters = (uint32_t)((total - data_sector) / per);
++	if (fat.clusters < 4085) {
++		printf("CEPHEUS WLAN: FAT12 is not supported\n");
++		return EFTYPE;
++	}
++	fat.fat32 = fat.clusters >= 65525;
++	fat.fat = (uint64_t)reserved * sector;
++	fat.fat_bytes = (uint64_t)fatsz * sector;
++	fat.root = root_sector * sector;
++	fat.root_entries = roots;
++	fat.root_cluster = fat.fat32 ? wl_le32(b + 44) : 0;
++	fat.data = data_sector * sector;
++	fat.ready = true;
++	printf("CEPHEUS WLAN: modem volume: FAT%u, sector %u, cluster %u, %u clusters\n", fat.fat32 ? 32 : 16, sector, fat.cluster,
++	    fat.clusters);
++	return 0;
++}
++
++static bool
++wl_cluster_ok(uint32_t c)
++{
++	return c >= 2 && c - 2 < fat.clusters;
++}
++
++/* The next cluster of a chain; 0 at its end or if it is broken. */
++static uint32_t
++wl_fat_next(uint32_t c)
++{
++	uint8_t b[4] = { 0 };
++	uint32_t size = fat.fat32 ? 4 : 2;
++
++	if (!wl_cluster_ok(c) || (uint64_t)(c + 1) * size > fat.fat_bytes || wl_modem_read(fat.fat + (uint64_t)c * size, b, size) != 0) {
++		return 0;
++	}
++	uint32_t n = wl_le32(b) & (fat.fat32 ? 0x0fffffffu : 0xffffu);
++	return wl_cluster_ok(n) ? n : 0;
++}
++
++struct wl_file {
++	uint32_t cluster, size;
++};
++
++/* Part of a file. It walks the chain from the start: fine for the headers this step reads. */
++static int
++wl_file_read(const struct wl_file *f, uint32_t off, void *out, uint32_t len)
++{
++	uint8_t *o = out;
++	uint32_t c = f->cluster;
++
++	if (off > f->size || len > f->size - off) {
++		return EINVAL;
++	}
++	for (uint32_t skip = off / fat.cluster; skip; --skip) {
++		c = wl_fat_next(c);
++	}
++	off %= fat.cluster;
++	while (len) {
++		uint32_t n = MIN(len, fat.cluster - off);
++		if (!wl_cluster_ok(c)) {
++			return EIO;
++		}
++		int error = wl_modem_read(fat.data + (uint64_t)(c - 2) * fat.cluster + off, o, n);
++		if (error) {
++			return error;
++		}
++		o += n;
++		len -= n;
++		off = 0;
++		if (len) {
++			c = wl_fat_next(c);
++		}
++	}
++	return 0;
++}
++
++/* Calls each() with every short name of a folder (cluster 0: the root of a FAT16 volume). each() returns true to stop. */
++static int
++wl_dir(uint32_t cluster, bool (*each)(const char *name, bool dir, const struct wl_file *f, void *arg), void *arg)
++{
++	bool fixed = cluster == 0 && !fat.fat32;
++	uint32_t c = cluster ? cluster : fat.root_cluster, max = fixed ? fat.root_entries : fat.cluster / 32;
++
++	for (uint32_t turns = 0; turns < 4096; ++turns) {
++		if (!fixed && !wl_cluster_ok(c)) {
++			return 0;
++		}
++		for (uint32_t i = 0; i < max; ++i) {
++			uint8_t e[32];
++			uint64_t at = fixed ? fat.root : fat.data + (uint64_t)(c - 2) * fat.cluster;
++			int error = wl_modem_read(at + i * 32, e, sizeof(e));
++			if (error) {
++				return error;
++			}
++			if (e[0] == 0) {
++				return 0;               /* nothing after this one */
++			}
++			if (e[0] == 0xe5 || (e[11] & 0x08)) {
++				continue;               /* deleted, a label or a piece of a long name */
++			}
++			char name[13];
++			unsigned n = 0;
++			for (unsigned k = 0; k < 11; ++k) {
++				if (e[k] == ' ') {
++					continue;
++				}
++				if (k >= 8 && n && !memchr(name, '.', n)) {
++					name[n++] = '.';
++				}
++				name[n++] = (char)((e[k] >= 'A' && e[k] <= 'Z') ? e[k] + 32 : (e[k] > 0x20 && e[k] < 0x7f) ? e[k] : '?');
++			}
++			name[n] = 0;
++			struct wl_file f = { wl_le16(e + 26) | (fat.fat32 ? wl_le16(e + 20) << 16 : 0), wl_le32(e + 28) };
++			if (each(name, (e[11] & 0x10) != 0, &f, arg)) {
++				return 0;
++			}
++		}
++		if (fixed) {
++			return 0;
++		}
++		c = wl_fat_next(c);
++	}
++	return EIO;
++}
++
++static struct {
++	struct wl_file mdt, wlanmdsp;
++	uint32_t pieces;                        /* modem.bNN */
++	uint64_t piece_bytes;
++	uint32_t boards, tables, others;
++} fw;
++
++static bool
++wl_is_image_dir(const char *name, bool dir, const struct wl_file *f, void *arg)
++{
++	if (dir && strcmp(name, "image") == 0) {
++		*(uint32_t *)arg = f->cluster;
++		return true;
++	}
++	return false;
++}
++
++static bool
++wl_fw_file(const char *name, bool dir, const struct wl_file *f, __unused void *arg)
++{
++	size_t len = strlen(name);
++
++	if (dir) {
++		return false;
++	}
++	if (strcmp(name, "modem.mdt") == 0) {
++		fw.mdt = *f;
++	} else if (strncmp(name, "modem.b", 7) == 0) {
++		++fw.pieces;
++		fw.piece_bytes += f->size;
++		return false;                           /* a summary is enough */
++	} else if (strcmp(name, "wlanmdsp.mbn") == 0) {
++		fw.wlanmdsp = *f;
++	} else if (strncmp(name, "bdwlan", 6) == 0) {
++		++fw.boards;
++	} else if (len > 4 && strcmp(name + len - 4, ".jsn") == 0) {
++		++fw.tables;
++	} else {
++		++fw.others;
++		return false;
++	}
++	printf("CEPHEUS WLAN: image/%s: %u bytes\n", name, f->size);
++	return false;
++}
++
++/* The program headers of modem.mdt say where in RAM the modem image goes. The reserved area is that of the Mi 9 device tree. */
++#define WL_MPSS_PA      0x8e000000u
++#define WL_MPSS_SIZE    0x09600000u
++
++static void
++wl_show_mdt(void)
++{
++	uint8_t h[52], p[32];
++	uint32_t lo = UINT32_MAX, hi = 0, loads = 0;
++	bool hash = false, reloc = false;
++
++	if (fw.mdt.size < sizeof(h) || wl_file_read(&fw.mdt, 0, h, sizeof(h)) != 0 || memcmp(h, "\177ELF\001\001", 6) != 0) {
++		printf("CEPHEUS WLAN: modem.mdt is missing or is not ELF32\n");
++		return;
++	}
++	uint32_t phoff = wl_le32(h + 28), n = wl_le16(h + 44);
++	if (wl_le16(h + 42) != sizeof(p) || n == 0 || n > 64) {
++		printf("CEPHEUS WLAN: modem.mdt: odd program headers (%u)\n", n);
++		return;
++	}
++	for (uint32_t i = 0; i < n; ++i) {
++		if (wl_file_read(&fw.mdt, phoff + i * (uint32_t)sizeof(p), p, sizeof(p)) != 0) {
++			printf("CEPHEUS WLAN: modem.mdt ends too soon\n");
++			return;
++		}
++		uint32_t pa = wl_le32(p + 12), mem = wl_le32(p + 20), flags = wl_le32(p + 24);
++		if (((flags >> 24) & 7) == 2) {
++			hash = true;                    /* the signed hashes, not code */
++			continue;
++		}
++		if (wl_le32(p) != 1 || mem == 0 || mem > UINT32_MAX - pa) {
++			continue;
++		}
++		++loads;
++		reloc |= (flags & (1u << 27)) != 0;
++		lo = MIN(lo, pa);
++		hi = MAX(hi, pa + mem);
++	}
++	bool fits = loads && lo >= WL_MPSS_PA && hi <= WL_MPSS_PA + WL_MPSS_SIZE;
++	printf("CEPHEUS WLAN: modem image: %u parts, 0x%x to 0x%x, signed hashes %s, %s; %s in 0x%x + 0x%x\n", loads, loads ? lo : 0, hi,
++	    hash ? "yes" : "NO", reloc ? "can be moved" : "fixed address", fits ? "FITS" : "does NOT fit", WL_MPSS_PA, WL_MPSS_SIZE);
++}
++
++static void
++wl_show_fw(void)
++{
++	uint32_t image = 0;
++
++	bzero(&fw, sizeof(fw));
++	if (wl_fat_open() != 0) {
++		return;
++	}
++	int error = wl_dir(0, wl_is_image_dir, &image);
++	if (error || !image) {
++		printf("CEPHEUS WLAN: no \"image\" folder (%d)\n", error);
++		return;
++	}
++	error = wl_dir(image, wl_fw_file, NULL);
++	printf("CEPHEUS WLAN: modem.bNN: %u files, %llu bytes; board files %u, .jsn %u, others %u (%d)\n", fw.pieces, fw.piece_bytes,
++	    fw.boards, fw.tables, fw.others, error);
++	wl_show_mdt();
++	printf("CEPHEUS WLAN: needed: modem %s, wlanmdsp.mbn %s, board file %s\n", fw.mdt.size && fw.pieces ? "yes" : "NO",
++	    fw.wlanmdsp.size ? "yes" : "NO", fw.boards ? "yes" : "NO");
++}
++
++/* ---- shared memory ---- */
++
++#define SMEM_PA         0x86000000u
++#define SMEM_SIZE       0x00200000u
++#define SMEM_TABLE      (SMEM_SIZE - 0x1000u)   /* the partition table is in the last 4 KiB */
++#define SMEM_APPS       0u
++#define SMEM_MODEM      1u
++#define SMEM_GLOBAL     0xfffeu
++
++static vm_offset_t smem;
++
++static uint32_t
++sm_rd(uint32_t off)
++{
++	if (off > SMEM_SIZE - 4) {
++		return 0;
++	}
++	uint32_t v = *(volatile uint32_t *)(smem + (off & ~3u));
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static uint32_t
++sm_rd16(uint32_t off)
++{
++	return (sm_rd(off) >> (8 * (off & 2u))) & 0xffffu;
++}
++
++static void
++wl_show_smem_items(uint32_t base, uint32_t size)
++{
++	uint32_t end = sm_rd(base + 12), items = 0;
++	char line[160];
++	size_t n = 0;
++
++	line[0] = 0;
++	if (end > size) {
++		printf("CEPHEUS WLAN:   odd partition header, end 0x%x\n", end);
++		return;
++	}
++	/* items without cache: a 16 byte header (0xa5a5, number, size, padding), then the data */
++	for (uint32_t e = 32; e + 16 <= end;) {
++		uint32_t len = sm_rd(base + e + 4), pad = sm_rd16(base + e + 10);
++		if (sm_rd16(base + e) != 0xa5a5 || len > size || pad > size) {
++			printf("CEPHEUS WLAN:   broken item at 0x%x\n", e);
++			break;
++		}
++		if (n < sizeof(line) - 8) {
++			n += (size_t)snprintf(line + n, sizeof(line) - n, " %u", sm_rd16(base + e + 2));
++		}
++		++items;
++		e += 16 + pad + len;
++	}
++	printf("CEPHEUS WLAN:   %u items:%s\n", items, line);
++}
++
++static void
++wl_show_smem(void)
++{
++	if (!smem) {
++		smem = ml_io_map_unmappable(SMEM_PA, SMEM_SIZE, WL_IO);
++	}
++	if (!smem) {
++		printf("CEPHEUS WLAN: smem: no mapping\n");
++		return;
++	}
++	uint32_t magic = sm_rd(SMEM_TABLE), n = sm_rd(SMEM_TABLE + 8);
++	if (magic != 0x434f5424u || n > 80) {           /* "$TOC" */
++		printf("CEPHEUS WLAN: smem: no partition table (0x%08x, %u)\n", magic, n);
++		return;
++	}
++	printf("CEPHEUS WLAN: smem: table version %u, %u partitions\n", sm_rd(SMEM_TABLE + 4), n);
++	for (uint32_t i = 0; i < n; ++i) {
++		uint32_t t = SMEM_TABLE + 32 + 48 * i, off = sm_rd(t), size = sm_rd(t + 4), hosts = sm_rd(t + 12);
++		uint32_t a = hosts & 0xffffu, b = hosts >> 16;
++		bool global = a == SMEM_GLOBAL && b == SMEM_GLOBAL;
++		bool ours = (a == SMEM_APPS && b == SMEM_MODEM) || (a == SMEM_MODEM && b == SMEM_APPS);
++		/* The partitions between two other processors are protected: a read there can stop the phone for good. */
++		if (!off || !size || (!global && !ours)) {
++			continue;
++		}
++		if (off > SMEM_SIZE || size > SMEM_SIZE - off) {
++			printf("CEPHEUS WLAN: smem: partition %u is out of the area\n", i);
++			continue;
++		}
++		printf("CEPHEUS WLAN: smem: %s: offset 0x%x, size 0x%x, magic 0x%08x, used 0x%x, cached from 0x%x\n",
++		    global ? "global" : "apps-modem", off, size, sm_rd(off), sm_rd(off + 12), sm_rd(off + 16));
++		if (sm_rd(off) == 0x54525024u) {        /* "$PRT" */
++			wl_show_smem_items(off, size);
++		}
++	}
++}
++
++/* ---- the SMMU of the system, for the stream of the Wi-Fi ---- */
++
++#define SMMU_PA         0x15000000u
++#define SMMU_SIZE       0x00020000u     /* the two global pages, with pages of 4 or 64 KiB */
++#define WL_STREAM       0x640u          /* device tree: iommus = <&apps_smmu 0x640 1> */
++#define WL_STREAM_MASK  0x1u
++
++static void
++wl_show_smmu(void)
++{
++	static vm_offset_t va;
++	uint32_t used = 0, spare = 0;
++
++	if (!va && !(va = ml_io_map_unmappable(SMMU_PA, SMMU_SIZE, WL_IO))) {
++		printf("CEPHEUS WLAN: smmu: no mapping\n");
++		return;
++	}
++#define SM_RD(o) (*(volatile uint32_t *)(va + (o)))
++	uint32_t cr0 = SM_RD(0), id0 = SM_RD(0x20), id1 = SM_RD(0x24);
++	uint32_t groups = MIN(id0 & 0xffu, 128u), banks = id1 & 0xffu, page = (id1 >> 31) ? 0x10000u : 0x1000u;
++	printf("CEPHEUS WLAN: smmu: sCR0 0x%08x ID0 0x%08x ID1 0x%08x: %u groups, %u banks, page 0x%x\n", cr0, id0, id1, groups, banks, page);
++	for (uint32_t i = 0; i < groups; ++i) {
++		uint32_t smr = SM_RD(0x800 + 4 * i), s2cr = SM_RD(0xc00 + 4 * i);
++		if (!(smr >> 31)) {
++			++spare;
++			continue;
++		}
++		++used;
++		uint32_t mask = ((smr >> 16) & 0x7fffu) | WL_STREAM_MASK;
++		bool wifi = (((smr & 0x7fffu) ^ WL_STREAM) & ~mask) == 0;
++		printf("CEPHEUS WLAN: smmu: group %u: stream 0x%x mask 0x%x, type %u, bank %u, CBAR 0x%08x%s\n", i, smr & 0x7fffu,
++		    (smr >> 16) & 0x7fffu, (s2cr >> 16) & 3u, s2cr & 0xffu, SM_RD(page + 4 * (s2cr & 0xffu)), wifi ? "  <- Wi-Fi" : "");
++	}
++#undef SM_RD
++	printf("CEPHEUS WLAN: smmu: %u groups in use, %u free\n", used, spare);
++}
++
++/* ---- power ---- */
++
++static void
++wl_show_power(void)
++{
++	static const char *const res[] = {
++		"cx.lvl", "mss.lvl",                            /* the modem */
++		"ldoa1", "ldoa7", "ldoc2", "ldoc11", "rfclka2", /* the Wi-Fi chip: 0.75, 1.8, 1.3 and 3.3 V, and its clock */
++	};
++	for (unsigned i = 0; i < sizeof(res) / sizeof(res[0]); ++i) {
++		int error = cepheus_rpmh_show(res[i]);
++		if (error) {
++			printf("CEPHEUS WLAN: %s: not usable (%d)\n", res[i], error);
++		}
++	}
++}
++
++/* UDP port 5141, lines "w ..." (cepheus_usb.c, always from the same thread). */
++void
++cepheus_wlan_console(const char *line)
++{
++	static const struct {
++		const char *name;
++		void (*run)(void);
++	} cmd[] = {
++		{ "parts", wl_show_parts }, { "fw", wl_show_fw }, { "power", wl_show_power }, { "smem", wl_show_smem },
++		{ "smmu", wl_show_smmu },
++	};
++	for (unsigned i = 0; i < sizeof(cmd) / sizeof(cmd[0]); ++i) {
++		if (strcmp(line, cmd[i].name) == 0) {
++			printf("CEPHEUS WLAN: %s\n", cmd[i].name);
++			cmd[i].run();
++			printf("CEPHEUS WLAN: %s: end\n", cmd[i].name);
++			return;
++		}
++	}
++	printf("CEPHEUS WLAN: read only: parts | fw | power | smem | smmu\n");
++}
++#endif /* ARM64_BOARD_CONFIG_CEPHEUS */
