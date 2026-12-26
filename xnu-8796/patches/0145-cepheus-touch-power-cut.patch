@@ -1,0 +1,270 @@
+diff --git a/bsd/dev/cepheus_rpmh.c b/bsd/dev/cepheus_rpmh.c
+index f7c887e..c6f756e 100644
+--- a/bsd/dev/cepheus_rpmh.c
++++ b/bsd/dev/cepheus_rpmh.c
+@@ -13,6 +13,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int cepheus_rpmh_vreg_enable(const char *res, unsigned mv);
++int cepheus_rpmh_vreg_disable(const char *res);
+ 
+ /* Live downstream DT has two positional reg entries, no reg-names. */
+ #define RH_RSC_PA       0x18220000u
+@@ -429,7 +430,7 @@ cepheus_rpmh_vreg_enable(const char *res, unsigned mv)
+ 		printf("CEPHEUS RPMH: expected ldoc11 2950..3400 mV or ldoc1 1700..1900 mV\n");
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_take()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -456,6 +457,30 @@ out:
+ 	return error;
+ }
+ 
++/* Only ldoc1, avdd of the touch IC: it is the one consumer of that regulator in the Mi 9 device tree. */
++int
++cepheus_rpmh_vreg_disable(const char *res)
++{
++	uint32_t address = 0;
++
++	if (strcmp(res, "ldoc1") != 0) {
++		return EINVAL;
++	}
++	if (!rh_take()) {
++		return EBUSY;
++	}
++	int error = rh_poisoned ? EIO : rh_map();
++	if (!error) {
++		error = rh_lookup(res, RH_VRM, &address, NULL);
++	}
++	if (!error) {
++		const uint32_t offset = 4, value = 0;
++		error = rh_send(address, 1, &offset, &value);
++	}
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
++
+ /*
+  * The votes of the modem and of the Wi-Fi chip, and nothing else. The voltages are the ones of the Mi 9 device tree (L11C: 3.0 to
+  * 3.312 V there). The three rails go to "turbo" while the modem runs: mx.lvl, the memories, has to be there before cx.lvl, the
+diff --git a/bsd/dev/cepheus_ts.c b/bsd/dev/cepheus_ts.c
+index 0e5fb5d..974a09b 100644
+--- a/bsd/dev/cepheus_ts.c
++++ b/bsd/dev/cepheus_ts.c
+@@ -17,6 +17,7 @@
+  *   3  + release reset, look for an ACK from 0x49 (SDA/SCL as 55/56, then swapped), read the FTS event FIFO for 1.5 s.
+  *   4  + sense on (0x93), poll the IRQ line and report touches to iOS (cepheus_hid_touch).
+  * cepheustsdelay=S: seconds after boot before starting (default 20).
++ * cepheustscut=0: never cut the power of the IC (see ts_power_cycle).
+  * Use with cepheustouch=0: the old driver pokes registers of another SoC.
+  */
+ #if defined(ARM64_BOARD_CONFIG_CEPHEUS)
+@@ -32,6 +33,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t thread_terminate(thread_t);
+ extern int cepheus_rpmh_vreg_enable(const char *res, unsigned mv);
++extern int cepheus_rpmh_vreg_disable(const char *res);
+ extern void cepheus_hid_touch(int finger, int down, int x, int y);
+ extern int cepheus_spmi_init(void);
+ extern int cepheus_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+@@ -58,7 +60,11 @@ void cepheus_ts_init(void);
+ #define TS_EV_MOTION    0x23u
+ #define TS_EV_ERROR     0xf3u
+ #define TS_EV_READY     0x03u           /* "controller ready", the only event left in the FIFO after a reset */
++#define TS_EV_STATUS    0x43u           /* 43 05 3x came around the ghost fingers after which the IC went silent (seen twice) */
+ #define TS_EV_SIZE      8u
++#define TS_GHOSTS       6               /* so many fingers at once are not real */
++#define TS_CUT_GAP_S    10u             /* at least this long between two power cuts for doubt */
++#define TS_AVDD_MV      1800u
+ #define TS_EV_LEFT      0x1fu           /* byte 7: how many events wait behind this one */
+ #define TS_BATCH        10u             /* events per read, at most */
+ 
+@@ -121,6 +127,9 @@ static struct {
+ static int ts_sleep_chan;
+ static bool ts_ready;                       /* stage 1 done: supplies on, pins mapped (the console needs it) */
+ static bool ts_rescan;                      /* the IC said "controller ready": it reset, scanning must be switched on again */
++static bool ts_doubt;                       /* it saw fingers that are not there, or calibrated itself again: do not trust it */
++static volatile bool ts_dark;               /* the display was just switched off */
++static bool ts_seen;                        /* a finger was reported since the display went off the last time */
+ static bool ts_dir;                         /* false: SDA = gpio55, SCL = gpio56; true: swapped */
+ static const bool ts_use_geni = false;     /* SE17 has no FIFO interface; see the header comment */
+ 
+@@ -846,6 +855,7 @@ ts_report(uint32_t mask, const int *x, const int *y)
+ 			}
+ 			ts.x[id] = x[id];
+ 			ts.y[id] = y[id];
++			ts_seen = true;
+ 		} else if (ts.active & bit) {
+ 			cepheus_hid_touch((int)id, 0, ts.x[id], ts.y[id]);
+ 		}
+@@ -899,6 +909,12 @@ ts_take_event(const uint8_t *ev, uint32_t *mask, int *x, int *y)
+ 		ts_report(*mask, x, y);
+ 	}
+ 	ts_parse_event(ev, mask, x, y);
++	if (enter && __builtin_popcount(*mask) >= TS_GHOSTS) {
++		ts_doubt = true;
++	} else if (ev[0] == TS_EV_STATUS && ev[1] == 0x05) {
++		/* 43 05 21 ends the calibration of a start: ghosts before it did no harm (seen in several boots). */
++		ts_doubt = (ev[2] >> 4) == 3 || (ts_doubt && ev[2] != 0x21);
++	}
+ 	if (ev[0] == TS_EV_READY) {
+ 		*mask = 0;                      /* the IC started again: it forgot its fingers */
+ 	}
+@@ -956,6 +972,76 @@ ts_drain(bool log_all)
+ 	return err;
+ }
+ 
++static void
++ts_level(unsigned id, bool high)            /* the pin is an output already */
++{
++	ts_wr(ts_find(id)->va, 4, high ? 2u : 0u);
++}
++
++/* avdd: tried again, because the mailbox may be busy with the Wi-Fi code or with an unfinished request. */
++static int
++ts_avdd(bool on)
++{
++	int err = EBUSY;
++
++	for (unsigned i = 0; i < 20 && err; ++i) {
++		if (i) {
++			ts_wait(20);
++		}
++		err = on ? cepheus_rpmh_vreg_enable("ldoc1", TS_AVDD_MV) : cepheus_rpmh_vreg_disable("ldoc1");
++	}
++	return err;
++}
++
++/*
++ * Take both supplies from the IC and start it again: vdd (gpio84) and avdd (ldoc1; nothing else in the phone's own device tree uses
++ * it). It has been seen silent with a good bus: no event with a finger on the glass, not even after a reset by pin; only a
++ * power-off of the phone brought it back. That happened although vdd was off until we started, so avdd has to go too. The bus and
++ * the reset are held low meanwhile, so they do not feed the IC. Takes about 0.35 s.
++ */
++static void
++ts_power_cycle(const char *why)
++{
++	static unsigned count;
++	int err = 0;
++
++	ts_report(0, ts.x, ts.y);
++	ts_level(12, false);
++	ts_sda_lo();
++	ts_scl_lo();
++	ts_level(84, false);
++	int off = ts_avdd(false);
++	ts_wait(200);
++	int on = ts_avdd(true);
++	ts_level(84, true);
++	ts_wait(10);
++	ts_sda_rel();
++	ts_scl_rel();
++	ts_level(12, true);
++	ts_wait(100);
++	ts_rescan = false;
++	for (unsigned i = 0; i < 10 && !ts_rescan; ++i) {
++		err = ts_drain(false);          /* "controller ready" */
++		ts_wait(5);
++	}
++	bool ready = ts_rescan;
++	int scan = ts_scan_on();
++	ts_rescan = false;
++	ts_doubt = false;
++	++count;
++	printf("CEPHEUS TS: power cut %u (%s): avdd off err=%d on err=%d, %s, read err=%d, scan mode on err=%d\n", count, why, off, on,
++	    ready ? "ready" : "NOT READY", err, scan);
++}
++
++/* From the framebuffer, when iOS switches the display. */
++void
++cepheus_ts_display(int off)
++{
++	if (off) {
++		ts_dark = true;
++	}
++}
++
+ /*
+  * Debug console for the IC, driven from the PC over UDP (cepheus_usb.c hands over the lines that start with "t ").
+  * Boot with cepheusts=1: stage 1 powers the IC and maps the pins, then these commands work. Output goes to the live
+@@ -1141,10 +1227,12 @@ static void
+ ts_thread(void *arg, wait_result_t result)
+ {
+ 	unsigned delay_s = 20;
++	unsigned cut = 1;
+ 	uint32_t level = 0;
+ 	(void)arg;
+ 	(void)result;
+ 	(void)PE_parse_boot_argn("cepheustsdelay", &delay_s, sizeof(delay_s));
++	(void)PE_parse_boot_argn("cepheustscut", &cut, sizeof(cut));
+ 	printf("CEPHEUS TS: stage %d, starting in %u s\n", ts.stage, delay_s);
+ 	ts_wait(delay_s * 1000u);
+ 
+@@ -1165,8 +1253,14 @@ ts_thread(void *arg, wait_result_t result)
+ 	/* Stage 1: rails and pins. The IC stays in reset (gpio12 low) until stage 3. */
+ 	bool ok = ts_gpio(122, 0, 3, 3, false, false);              /* IRQ input, 8 mA, pull-up */
+ 	ok = ts_gpio(12, 0, 3, 3, true, false) && ok;               /* reset output, held low */
+-	int perr = cepheus_rpmh_vreg_enable("ldoc1", 1800);         /* avdd */
+-	printf("CEPHEUS TS: avdd ldoc1 1800 mV vote err=%d\n", perr);
++	if (cut) {
++		/* Both supplies off: what ran before us (the boot loader, TWRP) may have left the IC powered and in a bad state. */
++		ok = ts_gpio(84, 0, 0, 0, true, false) && ok;
++		printf("CEPHEUS TS: power cut at the start: avdd off err=%d\n", ts_avdd(false));
++		ts_wait(500);
++	}
++	int perr = ts_avdd(true);
++	printf("CEPHEUS TS: avdd ldoc1 %u mV vote err=%d\n", TS_AVDD_MV, perr);
+ 	ok = ts_gpio(84, 0, 0, 0, true, true) && ok;                /* vdd (board regulator) on */
+ 	ts_wait(10);                                                /* DT start-up delay is 4 ms */
+ 	ok = ts_gpio(55, ts_use_geni ? 1 : 0, 0, 0, false, false) && ok;    /* SDA: qup17 or plain GPIO, 2 mA, no bias */
+@@ -1234,10 +1328,26 @@ ts_thread(void *arg, wait_result_t result)
+ 	ts_rescan = false;
+ 	printf("CEPHEUS TS: scan mode on err=%d; polling\n", cerr);
+ 	unsigned ticks = 0, polls = 0, lows = 0, shown = 0, reads = 0, told = 0;
+-	uint64_t start = 0, busy = 0;
++	uint64_t start = 0, busy = 0, next_cut = 0;
+ 	errors = 0;
++	ts_dark = false;
++	ts_doubt = false;
+ 	ts_bb_us = TS_BB_FAST;
+ 	while (!ts.dead) {
++		/*
++		 * Cut the power for doubt, but only with no finger down; and at display off when no finger came while it was on, in case
++		 * the IC is silent: then switching the display off and on brings the touch back.
++		 */
++		bool silent = ts_dark && !ts_seen;
++		if (ts_dark) {
++			ts_dark = false;
++			ts_seen = false;
++		}
++		if (cut && (silent || (ts_doubt && !ts.active && mach_absolute_time() >= next_cut))) {
++			ts_power_cycle(silent ? "no touch while the display was on" : "ghost fingers or new calibration");
++			ts_seen = false;
++			clock_interval_to_deadline(TS_CUT_GAP_S, NSEC_PER_SEC, &next_cut);
++		}
+ 		bool irq_low = !(ts_rd(ts_find(122)->va, 4) & 1u);
+ 		++polls;
+ 		lows += irq_low ? 1u : 0u;
+diff --git a/iokit/Kernel/arm/NabuFramebuffer.cpp b/iokit/Kernel/arm/NabuFramebuffer.cpp
+index 66d23de..b1a17b0 100644
+--- a/iokit/Kernel/arm/NabuFramebuffer.cpp
++++ b/iokit/Kernel/arm/NabuFramebuffer.cpp
+@@ -147,6 +147,7 @@ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ static AppleCLCD *gCepheusCLCD;
+ extern "C" void cepheus_trace_input(const char *what, int screen_off);   /* bsd/dev/cepheus_sample.c */
+ extern "C" void cepheus_trace_mark(char what);
++extern "C" void cepheus_ts_display(int off);              /* bsd/dev/cepheus_ts.c */
+ 
+ class IOMobileFramebufferUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
+@@ -702,6 +703,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			cepheus_trace_mark(off ? '-' : '+');
++			cepheus_ts_display(off);
+ 			IOLog("CEPHEUS FB: display %s\n", off ? "off" : "on");
+ 		}
+ 		break;

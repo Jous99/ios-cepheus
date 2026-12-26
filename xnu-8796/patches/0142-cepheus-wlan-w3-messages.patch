@@ -1,0 +1,2191 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index c2b1ff7..1628d63 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -118,6 +118,8 @@ bsd/dev/cepheus_gpu_vm.c			standard
+ bsd/dev/cepheus_cpu.c			standard
+ bsd/dev/cepheus_wlan.c			standard
+ bsd/dev/cepheus_modem.c			standard
++bsd/dev/cepheus_link.c			standard
++bsd/dev/cepheus_rfs.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/cepheus_link.c b/bsd/dev/cepheus_link.c
+new file mode 100644
+index 0000000..2736cd7
+--- /dev/null
++++ b/bsd/dev/cepheus_link.c
+@@ -0,0 +1,653 @@
++/*
++ * Wi-Fi of the Mi 9, step W3: messages with the modem.
++ *
++ * Two layers. Below, GLINK: two rings of bytes in the shared memory, one for each direction, with commands of 8 bytes and what
++ * follows them. Whoever wants to send needs an "intent" first: a buffer that the other side has promised. Above, QRTR: packets
++ * with the node and port of the sender and of the receiver, and a small directory of services that each side announces.
++ *
++ * Nothing here knows about the disk. The modem starts and stops in cepheus_modem.c, whose thread calls link_poll().
++ *
++ * Written for this kernel from the facts of the protocol (command numbers, layouts, order of the messages) as seen in Linux
++ * (qcom_glink_native, qcom_glink_smem, af_qrtr, ns) and in ios-flame (github.com/TajSmales/ios-flame). No code was copied.
++ */
++#if defined(ARM64_BOARD_CONFIG_CEPHEUS)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <vm/vm_kern.h>
++#include <libkern/libkern.h>
++#include "cepheus_wlan.h"
++#include "cepheus_link.h"
++
++#define LK_LOG(...)     printf("CEPHEUS LINK: " __VA_ARGS__)
++
++uint64_t
++link_ms(void)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000u;
++}
++
++/* ---- the two rings ---- */
++
++#define RING_WORDS      478u            /* item: four words, where each ring is being read and written */
++#define RING_OURS       479u
++#define RING_THEIRS     480u
++#define RING_SIZE       16384u
++#define RING_BELL       12u
++#define RING_SPARE      16u             /* a ring is never filled up */
++
++enum {
++	G_VERSION = 0, G_VERSION_ACK = 1, G_OPEN = 2, G_CLOSE = 3, G_OPEN_ACK = 4, G_INTENT = 5, G_DONE = 6, G_WANT = 7,
++	G_WANT_ACK = 8, G_DATA = 9, G_CLOSE_ACK = 11, G_MORE_DATA = 12, G_WAKE_ME = 13, G_DONE_REUSE = 14, G_SIGNALS = 15,
++};
++#define G_REUSE         1u              /* the only optional feature: an intent serves many times */
++
++#define CH_NAME         "IPCRTR"
++#define CH_OURS         1u              /* our number for the channel */
++#define NONE            0xffffffffu
++
++#define OUR_INTENTS     24u
++#define OUR_FIRST       8u              /* promised as soon as the channel is open */
++#define OUR_BYTES       4096u
++#define OUR_LIMIT       65536u
++#define THEIR_INTENTS   64u
++#define QUEUE           32u
++
++static struct {
++	vm_offset_t words, out, in;
++	uint32_t in_size;
++	bool ready, broken, reuse;
++	bool open_sent, open_ok;
++	uint32_t theirs;                /* the number of the modem for the channel, or NONE */
++	struct {
++		uint8_t *data;
++		uint32_t size, have;
++		bool live;
++	} mine[OUR_INTENTS];
++	struct {
++		uint32_t id, size;
++		bool live, busy;
++	} yours[THEIR_INTENTS];
++	bool wanted;                    /* we have asked for an intent */
++	uint64_t wanted_at;
++	unsigned first, count;          /* the queue */
++	uint32_t sent, received, dropped;
++} lk;
++
++static struct {
++	uint32_t len;
++	uint32_t data[LINK_PACKET / 4];
++} lk_queue[QUEUE];
++
++static uint32_t lk_out[(16 + LINK_PACKET + 8) / 4];
++
++static void
++lk_break(const char *why, uint32_t a, uint32_t b)
++{
++	if (!lk.broken) {
++		LK_LOG("BROKEN: %s (0x%x 0x%x)\n", why, a, b);
++	}
++	lk.broken = true;
++}
++
++/* Adds bytes to our ring; false if they do not fit now. The length is a multiple of 4. */
++static bool
++ring_put(const uint32_t *w, uint32_t len)
++{
++	uint32_t tail = md_rd(lk.words), head = md_rd(lk.words + 4), padded = (len + 7) & ~7u;
++
++	if (tail >= RING_SIZE || head >= RING_SIZE || (head & 7u)) {
++		lk_break("our ring", tail, head);
++		return false;
++	}
++	uint32_t used = head >= tail ? head - tail : head + RING_SIZE - tail;
++	if (RING_SIZE - used < padded + RING_SPARE) {
++		return false;
++	}
++	for (uint32_t i = 0; i < padded; i += 4) {
++		*(volatile uint32_t *)(lk.out + head) = i < len ? w[i / 4] : 0;
++		head = (head + 4) & (RING_SIZE - 1);
++	}
++	md_wr(lk.words + 4, head);                      /* with a barrier before and after */
++	cepheus_smem_ring(RING_BELL);
++	return true;
++}
++
++/* The commands that keep the link going: they cannot be lost. */
++static void
++command(uint32_t cmd, uint32_t p1, uint32_t p2, const void *data, uint32_t len)
++{
++	if (lk.broken || len > sizeof(lk_out) - 8) {
++		return;
++	}
++	lk_out[0] = cmd | p1 << 16;
++	lk_out[1] = p2;
++	lk_out[2 + len / 4] = 0;
++	if (len) {
++		memcpy(lk_out + 2, data, len);
++	}
++	for (unsigned ms = 0; !ring_put(lk_out, 8 + ((len + 3) & ~3u)) && !lk.broken; ++ms) {
++		if (ms == 500) {
++			lk_break("the modem does not read", cmd, p1);
++		}
++		cepheus_modem_pause(1);
++	}
++}
++
++static uint32_t
++ring_have(uint32_t *tail)
++{
++	uint32_t head = md_rd(lk.words + 12);
++
++	*tail = md_rd(lk.words + 8);
++	if (*tail >= lk.in_size || head >= lk.in_size || (*tail & 7u) || (head & 3u)) {
++		lk_break("their ring", *tail, head);
++		return 0;
++	}
++	return head >= *tail ? head - *tail : head + lk.in_size - *tail;
++}
++
++/* Copies from their ring, "off" bytes (a multiple of 4) after the first unread one. */
++static void
++ring_copy(uint32_t tail, uint32_t off, void *out, uint32_t len)
++{
++	uint8_t *o = out;
++
++	for (uint32_t i = 0; i < len; i += 4) {
++		uint32_t at = tail + off + i;
++		uint32_t w = md_rd(lk.in + (at >= lk.in_size ? at - lk.in_size : at));
++		memcpy(o + i, &w, MIN(4u, len - i));
++	}
++}
++
++static void
++ring_skip(uint32_t tail, uint32_t len)
++{
++	uint32_t at = tail + ((len + 7) & ~7u);
++
++	md_wr(lk.words + 8, at >= lk.in_size ? at - lk.in_size : at);
++}
++
++/* ---- intents: buffers promised to the modem, and by it ---- */
++
++static bool
++intent_new(uint32_t size)
++{
++	unsigned i = 0;
++	vm_offset_t va = 0;
++
++	while (i < OUR_INTENTS && lk.mine[i].live) {
++		++i;
++	}
++	if (i == OUR_INTENTS || size == 0 || size > OUR_LIMIT) {
++		return false;
++	}
++	size = (size + 7) & ~7u;
++	if (kmem_alloc(kernel_map, &va, round_page(size), KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return false;
++	}
++	lk.mine[i].data = (uint8_t *)va;
++	lk.mine[i].size = size;
++	lk.mine[i].have = 0;
++	lk.mine[i].live = true;
++	uint32_t pair[2] = { size, i + 1 };
++	command(G_INTENT, CH_OURS, 1, pair, sizeof(pair));
++	return true;
++}
++
++static void
++channel_step(void)
++{
++	if (lk.theirs == NONE) {
++		return;
++	}
++	if (!lk.open_sent) {
++		lk.open_sent = true;
++		command(G_OPEN, CH_OURS, sizeof(CH_NAME), CH_NAME, sizeof(CH_NAME));
++	}
++	if (lk.open_ok && !lk.mine[0].live) {
++		for (unsigned i = 0; i < OUR_FIRST; ++i) {
++			(void)intent_new(OUR_BYTES);
++		}
++		LK_LOG("the channel with the modem is open\n");
++	}
++}
++
++/* ---- packets ---- */
++
++static void packet(const uint8_t *p, uint32_t len);
++
++/* A piece of a packet. False: it is not complete in the ring yet. */
++static bool
++data_in(uint32_t tail, uint32_t have, uint32_t channel, uint32_t id)
++{
++	uint32_t size[2];
++
++	if (have < 16) {
++		return false;
++	}
++	ring_copy(tail, 8, size, sizeof(size));
++	if (size[0] > lk.in_size - 16 - RING_SPARE) {
++		lk_break("a piece longer than the ring", size[0], size[1]);
++		return false;
++	}
++	if (have < 16 + size[0]) {
++		return false;
++	}
++	if (channel != lk.theirs || id == 0 || id > OUR_INTENTS || !lk.mine[id - 1].live ||
++	    size[0] > lk.mine[id - 1].size - lk.mine[id - 1].have) {
++		++lk.dropped;
++		ring_skip(tail, 16 + size[0]);
++		return true;
++	}
++	uint8_t *data = lk.mine[id - 1].data;
++	ring_copy(tail, 16, data + lk.mine[id - 1].have, size[0]);
++	ring_skip(tail, 16 + size[0]);
++	lk.mine[id - 1].have += size[0];
++	if (size[1] == 0) {
++		uint32_t len = lk.mine[id - 1].have;
++		lk.mine[id - 1].have = 0;
++		++lk.received;
++		packet(data, len);
++		command(lk.reuse ? G_DONE_REUSE : G_DONE, CH_OURS, id, NULL, 0);
++		if (!lk.reuse) {
++			uint32_t pair[2] = { lk.mine[id - 1].size, id };
++			command(G_INTENT, CH_OURS, 1, pair, sizeof(pair));
++		}
++	}
++	return true;
++}
++
++static void
++promised(uint32_t size, uint32_t id)
++{
++	for (unsigned i = 0; i < THEIR_INTENTS; ++i) {
++		if (!lk.yours[i].live) {
++			lk.yours[i].id = id;
++			lk.yours[i].size = size;
++			lk.yours[i].busy = false;
++			lk.yours[i].live = true;
++			return;
++		}
++	}
++	++lk.dropped;
++}
++
++/* One command of the modem. False: nothing complete to read. */
++static bool
++command_in(void)
++{
++	uint32_t tail, have = ring_have(&tail), h[2];
++
++	if (have < 8) {
++		return false;
++	}
++	ring_copy(tail, 0, h, sizeof(h));
++	uint32_t cmd = h[0] & 0xffffu, p1 = h[0] >> 16, p2 = h[1];
++	switch (cmd) {
++	case G_DATA:
++	case G_MORE_DATA:
++		return data_in(tail, have, p1, p2);
++	case G_OPEN: {
++		char name[32] = "";
++		if (p2 == 0 || p2 > 256) {
++			lk_break("a channel with an odd name", p1, p2);
++			return false;
++		}
++		if (have < 8 + p2) {
++			return false;
++		}
++		ring_copy(tail, 8, name, MIN(p2, (uint32_t)sizeof(name) - 1));
++		ring_skip(tail, 8 + p2);
++		command(G_OPEN_ACK, p1, 0, NULL, 0);
++		if (strcmp(name, CH_NAME) == 0) {
++			lk.theirs = p1;
++		}
++		return true;
++	}
++	case G_INTENT: {
++		uint32_t pair[2];
++		if (p2 == 0 || p2 > (lk.in_size - 8 - RING_SPARE) / 8) {
++			lk_break("an odd list of buffers", p1, p2);
++			return false;
++		}
++		if (have < 8 + 8 * p2) {
++			return false;
++		}
++		for (uint32_t i = 0; i < p2 && p1 == lk.theirs; ++i) {
++			ring_copy(tail, 8 + 8 * i, pair, sizeof(pair));
++			promised(pair[0], pair[1]);
++		}
++		ring_skip(tail, 8 + 8 * p2);
++		return true;
++	}
++	default:
++		break;
++	}
++	ring_skip(tail, 8);
++	switch (cmd) {
++	case G_VERSION:
++		lk.reuse = (p2 & G_REUSE) != 0;
++		command(G_VERSION_ACK, 1, p2 & G_REUSE, NULL, 0);
++		break;
++	case G_VERSION_ACK:
++		lk.reuse = lk.reuse && (p2 & G_REUSE);
++		break;
++	case G_OPEN_ACK:
++		lk.open_ok = lk.open_ok || p1 == CH_OURS;
++		break;
++	case G_CLOSE:
++		command(G_CLOSE_ACK, p1, 0, NULL, 0);
++		if (p1 == lk.theirs) {
++			lk_break("the modem closed the channel", p1, 0);
++		}
++		break;
++	case G_DONE:
++	case G_DONE_REUSE:
++		for (unsigned i = 0; i < THEIR_INTENTS && p1 == lk.theirs; ++i) {
++			if (lk.yours[i].live && lk.yours[i].busy && lk.yours[i].id == p2) {
++				lk.yours[i].busy = false;
++				lk.yours[i].live = cmd == G_DONE_REUSE;
++				break;
++			}
++		}
++		break;
++	case G_WANT:
++		if (p1 == lk.theirs) {
++			command(G_WANT_ACK, CH_OURS, intent_new(p2), NULL, 0);
++		}
++		break;
++	case G_WANT_ACK:
++		lk.wanted = lk.wanted && p2 != 0;       /* no: ask again; yes: its buffer comes before this answer */
++		break;
++	case G_WAKE_ME:
++		cepheus_smem_ring(RING_BELL);
++		break;
++	case G_CLOSE_ACK:
++	case G_SIGNALS:
++		break;
++	default:
++		lk_break("unknown command", h[0], h[1]);
++		break;
++	}
++	return true;
++}
++
++/* The first packet of the queue goes in the smallest free buffer of the modem where it fits. */
++static bool
++queue_step(void)
++{
++	unsigned best = THEIR_INTENTS;
++
++	if (lk.count == 0 || lk.theirs == NONE || !lk.open_ok) {
++		return false;
++	}
++	uint32_t len = lk_queue[lk.first].len;
++	for (unsigned i = 0; i < THEIR_INTENTS; ++i) {
++		if (lk.yours[i].live && !lk.yours[i].busy && lk.yours[i].size >= len &&
++		    (best == THEIR_INTENTS || lk.yours[i].size < lk.yours[best].size)) {
++			best = i;
++		}
++	}
++	if (best == THEIR_INTENTS) {
++		if (!lk.wanted || link_ms() - lk.wanted_at > 500) {
++			lk.wanted = true;
++			lk.wanted_at = link_ms();
++			command(G_WANT, CH_OURS, len, NULL, 0);
++		}
++		return false;
++	}
++	lk_out[0] = G_DATA | CH_OURS << 16;
++	lk_out[1] = lk.yours[best].id;
++	lk_out[2] = len;
++	lk_out[3] = 0;
++	memcpy(lk_out + 4, lk_queue[lk.first].data, len);
++	if (!ring_put(lk_out, 16 + len)) {
++		return false;
++	}
++	lk.wanted = false;
++	lk.yours[best].busy = true;
++	lk.first = (lk.first + 1) % QUEUE;
++	--lk.count;
++	++lk.sent;
++	return true;
++}
++
++unsigned
++link_room(void)
++{
++	return QUEUE - lk.count;
++}
++
++/* ---- the directory of services ---- */
++
++enum { Q_DATA = 1, Q_HELLO = 2, Q_BYE = 3, Q_NEW = 4, Q_GONE = 5, Q_CLIENT_GONE = 6, Q_GO_ON = 7 };
++#define Q_CONTROL       0xfffffffeu
++#define SERVICES        96u
++
++static struct {
++	uint32_t service, instance, node, port;
++} services[SERVICES];
++static unsigned services_n;
++static bool hello_done;
++
++static bool
++packet_out(uint32_t type, uint32_t from, uint32_t node, uint32_t port, const void *data, uint32_t len)
++{
++	uint32_t padded = (len + 3) & ~3u;
++
++	if (len > LINK_PACKET - LINK_HEADER || lk.count == QUEUE) {
++		++lk.dropped;
++		return false;
++	}
++	unsigned at = (lk.first + lk.count) % QUEUE;
++	uint32_t *w = lk_queue[at].data;
++	w[0] = 1;                                       /* version */
++	w[1] = type;
++	w[2] = LINK_NODE;
++	w[3] = from;
++	w[4] = 0;                                       /* no receipt */
++	w[5] = len;
++	w[6] = node;
++	w[7] = port;
++	if (len) {
++		w[8 + (padded / 4 - 1)] = 0;
++		memcpy(w + 8, data, len);
++	}
++	lk_queue[at].len = LINK_HEADER + padded;
++	++lk.count;
++	return true;
++}
++
++bool
++link_send(uint32_t from_port, uint32_t node, uint32_t port, const void *data, uint32_t len)
++{
++	return packet_out(Q_DATA, from_port, node, port, data, len);
++}
++
++static void
++control_out(uint32_t type, uint32_t from, uint32_t node, uint32_t port, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
++{
++	const uint32_t w[5] = { type, a, b, c, d };
++
++	(void)packet_out(type, from, node, port, w, sizeof(w));
++}
++
++static void
++control_in(uint32_t from_node, const uint8_t *data, uint32_t len)
++{
++	uint32_t w[5] = { 0, 0, 0, 0, 0 };
++
++	memcpy(w, data, MIN(len, (uint32_t)sizeof(w)));
++	switch (w[0]) {
++	case Q_HELLO:
++		if (hello_done) {
++			break;
++		}
++		hello_done = true;
++		LK_LOG("the modem says hello\n");
++		control_out(Q_HELLO, Q_CONTROL, from_node, Q_CONTROL, 0, 0, 0, 0);
++		for (unsigned i = 0; i < rfs_count; ++i) {
++			const struct rfs_service *s = &rfs_services[i];
++			control_out(Q_NEW, Q_CONTROL, from_node, Q_CONTROL, s->service, s->version | s->instance << 8, LINK_NODE, s->port);
++		}
++		break;
++	case Q_NEW:
++		if (w[1] == 0 && w[2] == 0) {
++			break;                                  /* the end of a list */
++		}
++		for (unsigned i = 0; i < services_n; ++i) {
++			if (services[i].service == w[1] && services[i].instance == w[2] && services[i].node == w[3] && services[i].port == w[4]) {
++				return;
++			}
++		}
++		if (services_n < SERVICES) {
++			services[services_n].service = w[1];
++			services[services_n].instance = w[2];
++			services[services_n].node = w[3];
++			services[services_n++].port = w[4];
++			LK_LOG("the modem offers 0x%x, version %u, instance 0x%x, at %u:0x%x\n", w[1], w[2] & 0xffu, w[2] >> 8, w[3], w[4]);
++			if (w[1] == LINK_WLFW) {
++				LK_LOG("THE WI-FI FIRMWARE IS RUNNING\n");
++			}
++		}
++		break;
++	case Q_GONE:
++		for (unsigned i = 0; i < services_n; ++i) {
++			if (services[i].service == w[1] && services[i].node == w[3] && services[i].port == w[4]) {
++				LK_LOG("the modem no longer offers 0x%x\n", w[1]);
++				services[i] = services[--services_n];
++				break;
++			}
++		}
++		break;
++	case Q_CLIENT_GONE:
++		rfs_gone(w[1], w[2], false);
++		break;
++	case Q_BYE:
++		LK_LOG("the modem says goodbye\n");
++		rfs_gone(from_node, 0, true);
++		services_n = 0;
++		hello_done = false;
++		break;
++	default:
++		break;                                          /* the rest needs no answer from us */
++	}
++}
++
++static void
++packet(const uint8_t *p, uint32_t len)
++{
++	uint32_t w[8];
++
++	if (len < sizeof(w)) {
++		++lk.dropped;
++		return;
++	}
++	memcpy(w, p, sizeof(w));
++	if (w[0] != 1 || w[5] > len - sizeof(w)) {
++		++lk.dropped;
++		return;
++	}
++	const uint8_t *data = p + sizeof(w);
++	if (w[4]) {
++		/* it waits for this before it sends more to that port */
++		control_out(Q_GO_ON, w[7], w[2], w[3], w[6], w[7], 0, 0);
++	}
++	if (w[1] != Q_DATA || w[7] == Q_CONTROL) {
++		if (w[5] >= 4) {
++			control_in(w[2], data, w[5]);
++		}
++	} else if (w[6] == LINK_NODE) {
++		const struct link_from from = { w[2], w[3], w[7] };
++		rfs_packet(&from, data, w[5]);
++	}
++}
++
++/* ---- for the thread of the modem ---- */
++
++int
++link_prepare(void)
++{
++	uint32_t size = 0;
++
++	int error = rfs_prepare();
++	if (error) {
++		return error;
++	}
++	lk.theirs = NONE;
++	lk.words = cepheus_smem_item(RING_WORDS, 32, &size);
++	lk.out = cepheus_smem_item(RING_OURS, RING_SIZE, &size);
++	if (!lk.words || !lk.out) {
++		LK_LOG("no room for the rings in the shared memory\n");
++		return ENOSPC;
++	}
++	md_wr(lk.words + 4, 0);                         /* what we write: the end of ours, the start of theirs */
++	md_wr(lk.words + 8, 0);
++	return 0;
++}
++
++bool
++link_broken(void)
++{
++	return lk.broken;
++}
++
++bool
++link_has(uint32_t service)
++{
++	for (unsigned i = 0; i < services_n; ++i) {
++		if (services[i].service == service) {
++			return true;
++		}
++	}
++	return false;
++}
++
++bool
++link_poll(void)
++{
++	bool busy = false;
++
++	if (lk.broken) {
++		return false;
++	}
++	if (!lk.ready) {
++		uint32_t size = 0;
++		lk.in = cepheus_smem_item(RING_THEIRS, 0, &size);       /* the modem makes it when it starts */
++		if (!lk.in) {
++			return false;
++		}
++		if (size < 1024 || size > 0x40000 || (size & 7u)) {
++			lk_break("the ring of the modem has an odd size", size, 0);
++			return false;
++		}
++		lk.in_size = size;
++		lk.ready = true;
++		LK_LOG("the modem has its ring, %u bytes\n", size);
++		command(G_VERSION, 1, G_REUSE, NULL, 0);
++	}
++	for (unsigned i = 0; i < 64 && !lk.broken && command_in(); ++i) {
++		busy = true;
++	}
++	channel_step();
++	busy |= rfs_poll();
++	for (unsigned i = 0; i < QUEUE && !lk.broken && queue_step(); ++i) {
++		busy = true;
++	}
++	return busy;
++}
++
++void
++link_show(void)
++{
++	LK_LOG("%s; %u packets sent, %u received, %u dropped, %u waiting; %u services of the modem\n",
++	    lk.broken ? "BROKEN" : lk.open_ok ? "open" : lk.ready ? "opening" : "not started", lk.sent, lk.received, lk.dropped,
++	    lk.count, services_n);
++	rfs_show();
++}
++#endif /* ARM64_BOARD_CONFIG_CEPHEUS */
+diff --git a/bsd/dev/cepheus_link.h b/bsd/dev/cepheus_link.h
+new file mode 100644
+index 0000000..5a3ad90
+--- /dev/null
++++ b/bsd/dev/cepheus_link.h
+@@ -0,0 +1,38 @@
++/* Messages with the modem: cepheus_link.c carries them, cepheus_rfs.c answers what the modem asks. */
++#ifndef CEPHEUS_LINK_H
++#define CEPHEUS_LINK_H
++#include <stdint.h>
++#include <stdbool.h>
++
++#define LINK_NODE       1u              /* this processor; the modem is 0 */
++#define LINK_PACKET     1152u           /* longest packet we send, header included */
++#define LINK_HEADER     32u
++#define LINK_WLFW       0x45u           /* the service of the Wi-Fi firmware */
++
++struct link_from {
++	uint32_t node, port;            /* who sent it */
++	uint32_t to;                    /* the port of ours that it is for */
++};
++
++/* cepheus_link.c. Everything runs in the thread of the modem: no locks. */
++int link_prepare(void);                 /* before the modem starts */
++bool link_poll(void);                   /* true: there was something to do */
++bool link_broken(void);
++bool link_has(uint32_t service);        /* the modem offers it */
++unsigned link_room(void);               /* packets that still fit in the queue */
++bool link_send(uint32_t from_port, uint32_t node, uint32_t port, const void *data, uint32_t len);
++uint64_t link_ms(void);
++void link_show(void);
++
++/* cepheus_rfs.c */
++struct rfs_service {
++	uint32_t service, version, instance, port;
++};
++extern const struct rfs_service rfs_services[];
++extern const unsigned rfs_count;
++int rfs_prepare(void);
++bool rfs_poll(void);
++void rfs_packet(const struct link_from *from, const uint8_t *data, uint32_t len);
++void rfs_gone(uint32_t node, uint32_t port, bool all_ports);
++void rfs_show(void);
++#endif /* CEPHEUS_LINK_H */
+diff --git a/bsd/dev/cepheus_modem.c b/bsd/dev/cepheus_modem.c
+index b6c0125..70abf7a 100644
+--- a/bsd/dev/cepheus_modem.c
++++ b/bsd/dev/cepheus_modem.c
+@@ -6,10 +6,11 @@
+  *   w state       what the modem says of itself in the shared memory
+  *   w radio on    power and clock of the Wi-Fi chip
+  *   w modem on    load the modem, start it, watch it for 20 seconds and stop it again; once per boot
+- *   w modem off   stop it before that
++ *   w net on      the same, but answer what it asks (step W3) and leave it running
++ *   w modem off   stop it
+  *
+- * The modem is stopped on purpose: it asks this processor for its saved data (step W3), and without an answer it gives up after
+- * about 40 seconds. It has no other way to the disk, so in this step it can neither read nor write modemst1, modemst2, fsg, fsc
++ * With "modem on" it is stopped on purpose: it asks this processor for its saved data (step W3), and without an answer it gives up after
++ * about 40 seconds. It has no other way to the disk, so there it can neither read nor write modemst1, modemst2, fsg, fsc
+  * or persist. This file does not write to the disk either. TrustZone checks the signature of the image and starts it.
+  *
+  * Written for this kernel from the facts of the hardware: addresses, item numbers, call numbers and the order of the steps, as
+@@ -22,11 +23,13 @@
+ #include <sys/kernel.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
++#include <kern/sched_prim.h>
+ #include <arm/caches_internal.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
+ #include <libkern/libkern.h>
+ #include "cepheus_wlan.h"
++#include "cepheus_link.h"
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern boolean_t pmap_valid_page(ppnum_t pn);
+@@ -46,22 +49,6 @@ extern void ml_io_unmap(vm_offset_t addr, vm_size_t size);
+ 
+ #define MD_LOG(...)     printf("CEPHEUS MODEM: " __VA_ARGS__)
+ 
+-static uint32_t
+-md_rd(vm_offset_t va)
+-{
+-	uint32_t v = *(volatile uint32_t *)va;
+-	__asm__ volatile ("dmb oshld" ::: "memory");
+-	return v;
+-}
+-
+-static void
+-md_wr(vm_offset_t va, uint32_t v)
+-{
+-	__asm__ volatile ("dsb sy" ::: "memory");
+-	*(volatile uint32_t *)va = v;
+-	__asm__ volatile ("dsb sy" ::: "memory");
+-}
+-
+ static void
+ md_sleep_ms(int ms)
+ {
+@@ -223,6 +210,36 @@ sm_add(const struct md_area *a, uint32_t item, uint32_t size)
+ 	return off;
+ }
+ 
++/* For cepheus_link.c: an item of the area shared with the modem, made if it has to be. */
++uintptr_t
++cepheus_smem_item(uint32_t item, uint32_t create, uint32_t *size)
++{
++	struct md_area a;
++	uint32_t off = 0;
++
++	*size = create;
++	if (md_map() == 0 && sm_area(false, &a)) {
++		off = create ? sm_add(&a, item, create) : sm_find(&a, item, size);
++	}
++	return off && !(off & 3u) ? md_smem + off : 0;
++}
++
++void
++cepheus_smem_ring(unsigned bell)
++{
++	md_ring(bell);
++}
++
++void
++cepheus_modem_pause(int ms)
++{
++	static int chan;
++
++	/* tsleep counts in hundredths of a second: too slow for a conversation */
++	(void)assert_wait_timeout((event_t)&chan, THREAD_UNINT, (uint32_t)ms, 1000 * NSEC_PER_USEC);
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
+ /* ---- the state bits that this processor and the modem show each other (SMP2P) ---- */
+ 
+ #define P2P_OUT         428u
+@@ -337,6 +354,9 @@ md_show_reason(void)
+ /* ---- messages to the always-on processor ---- */
+ 
+ #define AOP_UP          0xffffu
++#define AOP_ROOM        0x34u           /* bytes of the box where we write, and where it is */
++#define AOP_BOX         0x38u
++#define AOP_MESSAGE     64u             /* every message has this length, filled with zeros */
+ 
+ static int
+ aop_wait(uint32_t off, uint32_t want)
+@@ -350,51 +370,81 @@ aop_wait(uint32_t off, uint32_t want)
+ 	return ETIMEDOUT;
+ }
+ 
++static void
++aop_show(void)
++{
++	MD_LOG("mailbox: magic 0x%x, version %u, box of %u bytes at 0x%x\n", md_rd(md_aop), md_rd(md_aop + 4),
++	    md_rd(md_aop + AOP_ROOM), md_rd(md_aop + AOP_BOX));
++	MD_LOG("mailbox: its side 0x%x 0x%x 0x%x 0x%x, ours 0x%x 0x%x 0x%x 0x%x\n", md_rd(md_aop + 0x0c), md_rd(md_aop + 0x10),
++	    md_rd(md_aop + 0x14), md_rd(md_aop + 0x18), md_rd(md_aop + 0x24), md_rd(md_aop + 0x28), md_rd(md_aop + 0x2c),
++	    md_rd(md_aop + 0x30));
++}
++
+ static bool
+ aop_there(void)
+ {
+-	return md_rd(md_aop) == 0x4d41494cu && md_rd(md_aop + 4) == 1;          /* "MAIL", version 1 */
++	uint32_t room = md_rd(md_aop + AOP_ROOM), box = md_rd(md_aop + AOP_BOX);
++
++	if (md_rd(md_aop) == 0x4d41494cu && md_rd(md_aop + 4) == 1 &&           /* "MAIL", version 1 */
++	    !(box & 3u) && box >= AOP_BOX + 4 && box <= 0x1000u - 4 - AOP_MESSAGE && room >= 4 + AOP_MESSAGE) {
++		return true;
++	}
++	aop_show();
++	return false;
++}
++
++/* Each side says that its link and its channel are up, and the other one answers in the next word. */
++static int
++aop_open(void)
++{
++	int error;
++
++	if (md_rd(md_aop + 0x24) == AOP_UP && md_rd(md_aop + 0x2c) == AOP_UP && md_rd(md_aop + 0x30) == AOP_UP) {
++		return 0;
++	}
++	md_wr(md_aop + 0x10, md_rd(md_aop + 0x0c));             /* its link: seen */
++	md_wr(md_aop + 0x24, AOP_UP);                           /* our link */
++	md_ring(MD_BELL_AOP);
++	if ((error = aop_wait(0x28, AOP_UP)) != 0) {
++		return error;
++	}
++	md_wr(md_aop + 0x2c, AOP_UP);                           /* our channel */
++	md_ring(MD_BELL_AOP);
++	if ((error = aop_wait(0x14, AOP_UP)) != 0) {
++		return error;
++	}
++	md_wr(md_aop + 0x18, AOP_UP);                           /* its channel: seen */
++	md_ring(MD_BELL_AOP);
++	return aop_wait(0x30, AOP_UP);
+ }
+ 
+ static int
+ aop_send(const char *text)
+ {
+-	uint32_t msg[16] = { 0 };
+-	int error = 0;
++	uint32_t msg[AOP_MESSAGE / 4] = { 0 };
+ 
+ 	if (!aop_there() || strlen(text) >= sizeof(msg)) {
+ 		return ENXIO;
+ 	}
+-	if (md_rd(md_aop + 0x24) != AOP_UP || md_rd(md_aop + 0x2c) != AOP_UP || md_rd(md_aop + 0x30) != AOP_UP) {
+-		md_wr(md_aop + 0x10, md_rd(md_aop + 0x0c));     /* its link: seen */
+-		md_wr(md_aop + 0x24, AOP_UP);                   /* our link */
+-		md_ring(MD_BELL_AOP);
+-		if ((error = aop_wait(0x28, AOP_UP)) != 0) {
+-			return error;
+-		}
+-		md_wr(md_aop + 0x2c, AOP_UP);                   /* our channel */
+-		md_ring(MD_BELL_AOP);
+-		if ((error = aop_wait(0x14, AOP_UP)) != 0) {
+-			return error;
+-		}
+-		md_wr(md_aop + 0x18, AOP_UP);                   /* its channel: seen */
+-		md_ring(MD_BELL_AOP);
+-		if ((error = aop_wait(0x30, AOP_UP)) != 0) {
+-			return error;
+-		}
+-	}
+-	uint32_t box = md_rd(md_aop + 0x38), room = md_rd(md_aop + 0x3c);
+-	if ((box & 3u) || box > 0x1000u - 4 - sizeof(msg) || room < 4 + sizeof(msg)) {
+-		return EIO;
++	int error = aop_open();
++	if (error) {
++		MD_LOG("the mailbox does not open (%d)\n", error);
++		aop_show();
++		return error;
+ 	}
++	uint32_t box = md_rd(md_aop + AOP_BOX);
+ 	memcpy(msg, text, strlen(text));
+-	for (unsigned i = 0; i < 16; ++i) {
++	for (unsigned i = 0; i < AOP_MESSAGE / 4; ++i) {
+ 		md_wr(md_aop + box + 4 + 4 * i, msg[i]);
+ 	}
+-	md_wr(md_aop + box, (uint32_t)sizeof(msg));             /* the length last; it goes back to 0 when it is read */
++	md_wr(md_aop + box, AOP_MESSAGE);                       /* the length last; it goes back to 0 when it is read */
+ 	md_ring(MD_BELL_AOP);
+ 	error = aop_wait(box, 0);
+ 	MD_LOG("message %s: %s\n", text, error ? "NO ANSWER" : "ok");
++	if (error) {
++		md_wr(md_aop + box, 0);                         /* take it back */
++		aop_show();
++	}
+ 	return error;
+ }
+ 
+@@ -405,6 +455,8 @@ aop_send(const char *text)
+ #define TZ_LOADER       0x200u          /* the service that checks and starts the other processors */
+ #define TZ_HAS_CALL     0x601u
+ #define TZ_SHARE        0xc16u
++#define TZ_US           3u              /* the owners of the memory */
++#define TZ_THE_MODEM    15u
+ #define TZ_INIT         1u
+ #define TZ_MEMORY       2u
+ #define TZ_START        5u
+@@ -435,18 +487,18 @@ md_smc(uint64_t r[7])
+ #endif
+ 
+ /*
+- * A call with up to three arguments; "kinds" says how many there are and which are buffers. The answer is x0 (0: the call was
++ * A call. x2 to x4 are its first three arguments and x5 the fourth, or the address of the rest if there are more; "kinds" says how many there are and which are buffers. The answer is x0 (0: the call was
+  * made) and x1 to x3 (the result). An interrupted call (1) goes on with the session it gives; a busy one (-12) is made again.
+  */
+ static uint32_t
+-tz_raw(uint32_t function, uint64_t kinds, uint64_t a, uint64_t b, uint64_t c, uint64_t r[7])
++tz_raw(uint32_t function, uint64_t kinds, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t r[7])
+ {
+ 	uint32_t resumed = 0;
+ 
+ 	for (unsigned busy = 0;; ++busy) {
+ 		uint64_t call = TZ_CALL | function, session = 0;
+ 		do {
+-			uint64_t next[7] = { call, kinds, a, b, c, 0, session };
++			uint64_t next[7] = { call, kinds, a, b, c, d, session };
+ 			memcpy(r, next, sizeof(next));
+ 			MD_SMC(r);
+ 			call = 1;
+@@ -465,7 +517,7 @@ static bool
+ tz_call(const char *what, uint32_t cmd, uint64_t kinds, uint64_t a, uint64_t b, uint64_t *result)
+ {
+ 	uint64_t r[7];
+-	uint32_t resumed = tz_raw(TZ_LOADER | cmd, kinds, TZ_MODEM, a, b, r);
++	uint32_t resumed = tz_raw(TZ_LOADER | cmd, kinds, TZ_MODEM, a, b, 0, r);
+ 
+ 	*result = r[1];
+ 	MD_LOG("TrustZone, %s: 0x%llx 0x%llx 0x%llx 0x%llx (resumed %u times)\n", what, r[0], r[1], r[2], r[3], resumed);
+@@ -496,17 +548,56 @@ tz_ask(void)
+ 	uint64_t r[7];
+ 
+ 	for (unsigned i = 0; i < sizeof(calls) / sizeof(calls[0]); ++i) {
+-		uint32_t resumed = tz_raw(TZ_HAS_CALL, 1, 0x02000000u | calls[i].function, 0, 0, r);
++		uint32_t resumed = tz_raw(TZ_HAS_CALL, 1, 0x02000000u | calls[i].function, 0, 0, 0, r);
+ 		MD_LOG("TrustZone, has the call 0x%x (%s)?: 0x%llx 0x%llx 0x%llx 0x%llx (resumed %u times)\n", calls[i].function,
+ 		    calls[i].name, r[0], r[1], r[2], r[3], resumed);
+ 	}
+ 	for (unsigned i = 0; i < sizeof(cpus) / sizeof(cpus[0]); ++i) {
+-		uint32_t resumed = tz_raw(TZ_LOADER | TZ_KNOWN, 1, cpus[i].number, 0, 0, r);
++		uint32_t resumed = tz_raw(TZ_LOADER | TZ_KNOWN, 1, cpus[i].number, 0, 0, 0, r);
+ 		MD_LOG("TrustZone, knows %u (%s)?: 0x%llx 0x%llx 0x%llx 0x%llx (resumed %u times)\n", cpus[i].number, cpus[i].name,
+ 		    r[0], r[1], r[2], r[3], resumed);
+ 	}
+ }
+ 
++/*
++ * Memory of this processor that the modem can use too. The call takes three lists: the memory, who has it now and who will.
++ * It is not undone: the modem would fail on its next access.
++ */
++int
++cepheus_modem_share(uint64_t pa, uint64_t size)
++{
++	static vm_offset_t page;
++	uint64_t r[7];
++
++	if (!page && kmem_alloc_contig(kernel_map, &page, PAGE_SIZE, PAGE_MASK, (ppnum_t)atop(0xffffffffu), 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return ENOMEM;
++	}
++	uint64_t at = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)page));
++	uint64_t *memory = (uint64_t *)page, *rest = memory + 8;
++	uint32_t *now = (uint32_t *)(page + 128), *then = (uint32_t *)(page + 192);
++	if (!at) {
++		return ENOMEM;
++	}
++	memory[0] = pa;
++	memory[1] = size;
++	now[0] = TZ_US;
++	for (unsigned i = 0; i < 2; ++i) {              /* number, permission to read and write, and an unused address and size */
++		bzero(then + 6 * i, 24);
++		then[6 * i] = i ? TZ_THE_MODEM : TZ_US;
++		then[6 * i + 1] = 6;
++	}
++	rest[0] = 4;                                    /* bytes of the list of who has it now */
++	rest[1] = at + 192;
++	rest[2] = 48;
++	rest[3] = 0;
++	flush_dcache64((addr64_t)at, 256, TRUE);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	uint32_t resumed = tz_raw(TZ_SHARE, 7 | 1 << 4 | 1 << 8 | 1 << 12, at, 16, at + 128, at + 64, r);
++	MD_LOG("TrustZone, share memory: 0x%llx 0x%llx (resumed %u times)\n", r[0], r[1], resumed);
++	return r[0] == 0 && r[1] == 0 ? 0 : EPERM;
++}
++
+ /* ---- the image ---- */
+ 
+ struct md_part {
+@@ -795,8 +886,10 @@ md_check(void)
+ 		}
+ 	}
+ 	if (!aop_there()) {
+-		MD_LOG("the mailbox of the always-on processor is not there\n");
++		MD_LOG("the mailbox of the always-on processor is not there or is odd\n");
+ 		++bad;
++	} else {
++		aop_show();
+ 	}
+ 	MD_LOG("check: %s\n", bad ? "NOT READY" : "ready to start");
+ 	return bad ? ENXIO : 0;
+@@ -833,7 +926,7 @@ md_undo(void)
+ }
+ 
+ static void
+-md_run(void)
++md_run(bool net)
+ {
+ 	uint64_t r;
+ 	uint32_t flags, at, state = 0;
+@@ -842,6 +935,10 @@ md_run(void)
+ 	if (error) {
+ 		return;
+ 	}
++	if (net && (error = link_prepare()) != 0) {
++		MD_LOG("the messages cannot be prepared (%d)\n", error);
++		return;
++	}
+ 	tz_ask();                                               /* for the log only: the signature decides */
+ 	md_used = true;
+ 	if ((error = cepheus_rpmh_wifi_vote("mx.lvl", true)) != 0 || (error = cepheus_rpmh_wifi_vote("cx.lvl", true)) != 0 ||
+@@ -876,7 +973,7 @@ md_run(void)
+ 	}
+ 	MD_LOG("loaded, %u bytes\n", md.total);
+ 	if ((error = aop_send("{class: image, res: load_state, name: modem, val: on}")) != 0) {
+-		MD_LOG("the always-on processor does not answer (%d)\n", error);
++		MD_LOG("the message to the always-on processor failed (%d)\n", error);
+ 		md_undo();
+ 		return;
+ 	}
+@@ -888,23 +985,43 @@ md_run(void)
+ 		md_stop(false);
+ 		return;
+ 	}
+-	bool ready = false;
+-	for (uint32_t ms = 0; ms < MD_WATCH_S * 1000 && !__atomic_load_n(&md_stop_asked, __ATOMIC_ACQUIRE); ms += 50) {
+-		uint32_t now = p2p_poll();
+-		if (now != state) {
+-			state = now;
+-			MD_LOG("after %u ms:\n", ms);
+-			md_show_state();
+-		}
+-		if (state & P2P_FATAL) {
+-			md_show_reason();
++	bool ready = false, wlan = false;
++	uint64_t begin = link_ms(), worked = begin, looked = 0;
++	while (!__atomic_load_n(&md_stop_asked, __ATOMIC_ACQUIRE)) {
++		uint64_t ms = link_ms() - begin;
++		if ((!ready || !net) && ms >= MD_WATCH_S * 1000) {
+ 			break;
+ 		}
+-		if (!ready && (state & P2P_READY)) {
+-			ready = true;
+-			MD_LOG("THE MODEM IS RUNNING\n");
++		if (looked == 0 || ms - looked >= 50) {
++			looked = ms ? ms : 1;
++			uint32_t now = p2p_poll();
++			if (now != state) {
++				state = now;
++				MD_LOG("after %llu ms:\n", ms);
++				md_show_state();
++			}
++			if (state & P2P_FATAL) {
++				md_show_reason();
++				break;
++			}
++			if (!ready && (state & P2P_READY)) {
++				ready = true;
++				MD_LOG("THE MODEM IS RUNNING\n");
++			}
++		}
++		if (net && link_poll()) {
++			worked = link_ms();
+ 		}
+-		md_sleep_ms(50);
++		if (net && !wlan && link_has(LINK_WLFW)) {
++			wlan = true;
++			MD_LOG("the Wi-Fi firmware answers after %llu ms\n", ms);
++			link_show();
++		}
++		/* awake while they talk, almost asleep when they do not */
++		cepheus_modem_pause(net && link_ms() - worked < 200 ? 1 : net ? 10 : 50);
++	}
++	if (net) {
++		link_show();
+ 	}
+ 	if (!ready) {
+ 		MD_LOG("it never said that it is ready\n");
+@@ -931,7 +1048,7 @@ md_radio(void)
+ 	}
+ }
+ 
+-enum { MD_DO_CHECK, MD_DO_TZ, MD_DO_RADIO, MD_DO_MODEM };
++enum { MD_DO_CHECK, MD_DO_TZ, MD_DO_RADIO, MD_DO_MODEM, MD_DO_NET };
+ 
+ /* These take seconds: not in the thread of the network. */
+ static void
+@@ -948,7 +1065,7 @@ md_thread(void *what, __unused wait_result_t w)
+ 		md_radio();
+ 		break;
+ 	default:
+-		md_run();
++		md_run((int)(uintptr_t)what == MD_DO_NET);
+ 		break;
+ 	}
+ 	MD_LOG("end\n");
+@@ -964,6 +1081,7 @@ cepheus_modem_console(const char *line)
+ 	if (strcmp(line, "state") == 0) {
+ 		if (md_map() == 0) {
+ 			md_show_state();
++			link_show();
+ 		}
+ 		return true;
+ 	}
+@@ -980,6 +1098,8 @@ cepheus_modem_console(const char *line)
+ 		what = MD_DO_RADIO;
+ 	} else if (strcmp(line, "modem on") == 0) {
+ 		what = MD_DO_MODEM;
++	} else if (strcmp(line, "net on") == 0) {
++		what = MD_DO_NET;
+ 	} else {
+ 		return false;
+ 	}
+@@ -987,7 +1107,7 @@ cepheus_modem_console(const char *line)
+ 		MD_LOG("busy\n");
+ 		return true;
+ 	}
+-	if (what == MD_DO_MODEM && md_used) {
++	if ((what == MD_DO_MODEM || what == MD_DO_NET) && md_used) {
+ 		MD_LOG("only once per boot: restart the phone first\n");
+ 		__atomic_store_n(&md_working, 0, __ATOMIC_RELEASE);
+ 		return true;
+diff --git a/bsd/dev/cepheus_rfs.c b/bsd/dev/cepheus_rfs.c
+new file mode 100644
+index 0000000..5cbc530
+--- /dev/null
++++ b/bsd/dev/cepheus_rfs.c
+@@ -0,0 +1,825 @@
++/*
++ * Wi-Fi of the Mi 9, step W3: what the modem asks of this processor before it runs the Wi-Fi firmware.
++ *
++ *   its saved data   (service 14)     reads and writes of modemst1, modemst2, fsg and fsc
++ *   its processes    (service 0x40)   which part of the modem gives which service
++ *   its files        (service 4096)   the Wi-Fi firmware and small files, block by block (TFTP)
++ *
++ * THE DISK IS NEVER WRITTEN. The four partitions, which hold the IMEI and the calibration, are read once into memory, and the
++ * modem reads and writes that copy, which is lost at restart. The only disk function this file calls is cepheus_part_read(),
++ * and the kernel functions of the Wi-Fi have no other way to the disk. The same goes for the files that the modem saves.
++ *
++ * Written for this kernel from the facts of the protocols (message numbers, fields, order) as seen in Linux, in the rmtfs,
++ * pd-mapper and tqftpserv tools and in ios-flame (github.com/TajSmales/ios-flame). No code was copied from them.
++ */
++#if defined(ARM64_BOARD_CONFIG_CEPHEUS)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <libkern/libkern.h>
++#include "cepheus_wlan.h"
++#include "cepheus_link.h"
++
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++
++#define RF_LOG(...)     printf("CEPHEUS RFS: " __VA_ARGS__)
++
++#define PORT_DATA       0x4010u
++#define PORT_DOMAINS    0x4011u
++#define PORT_FILES      0x4012u
++#define PORT_TRANSFER   0x4100u         /* and the next ones, one for each transfer */
++
++const struct rfs_service rfs_services[] = {
++	{ 14, 1, 0, PORT_DATA },
++	{ 0x40, 1, 1, PORT_DOMAINS },
++	{ 4096, 1, 0, PORT_FILES },
++};
++const unsigned rfs_count = sizeof(rfs_services) / sizeof(rfs_services[0]);
++
++static uint32_t
++get(const uint8_t *p, unsigned bytes)
++{
++	uint32_t v = 0;
++
++	for (unsigned i = 0; i < bytes; ++i) {
++		v |= (uint32_t)p[i] << 8 * i;
++	}
++	return v;
++}
++
++static void *
++memory(uint32_t size)
++{
++	vm_offset_t va = 0;
++
++	return kmem_alloc(kernel_map, &va, round_page(size), KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS ?
++	       (void *)va : NULL;
++}
++
++/* ---- QMI: a header of 7 bytes and fields { number, length of 2 bytes, value } ---- */
++
++#define QMI_MAX         512u
++#define QMI_OK          0u
++#define QMI_MALFORMED   1u
++#define QMI_NO_MEMORY   2u
++#define QMI_INTERNAL    3u
++#define QMI_UNSUPPORTED 0x47u
++
++struct qmi {
++	const struct link_from *from;
++	uint32_t txn, id;
++	const uint8_t *fields;
++	uint32_t len;
++	uint8_t out[QMI_MAX];
++	uint32_t n;
++};
++
++static const uint8_t *
++qmi_field(const struct qmi *q, uint8_t number, uint32_t *len)
++{
++	for (uint32_t at = 0; at + 3 <= q->len;) {
++		uint32_t size = get(q->fields + at + 1, 2);
++		if (size > q->len - at - 3) {
++			break;
++		}
++		if (q->fields[at] == number) {
++			*len = size;
++			return q->fields + at + 3;
++		}
++		at += 3 + size;
++	}
++	*len = 0;
++	return NULL;
++}
++
++static uint32_t
++qmi_number(const struct qmi *q, uint8_t number, uint32_t otherwise)
++{
++	uint32_t len;
++	const uint8_t *p = qmi_field(q, number, &len);
++
++	return p && len && len <= 4 ? get(p, len) : otherwise;
++}
++
++static void
++qmi_bytes(struct qmi *q, const void *data, uint32_t len)
++{
++	if (len <= QMI_MAX - q->n) {
++		memcpy(q->out + q->n, data, len);
++		q->n += len;
++	}
++}
++
++static void
++qmi_add(struct qmi *q, uint8_t number, uint64_t value, uint32_t len)
++{
++	const uint8_t head[3] = { number, (uint8_t)len, 0 };
++
++	qmi_bytes(q, head, sizeof(head));
++	qmi_bytes(q, &value, len);
++}
++
++static void
++qmi_begin(struct qmi *q, uint32_t error)
++{
++	q->n = 7;
++	qmi_add(q, 2, (error ? 1u : 0u) | error << 16, 4);
++}
++
++static void
++qmi_end(struct qmi *q)
++{
++	q->out[0] = 2;                                  /* an answer */
++	q->out[1] = (uint8_t)q->txn;
++	q->out[2] = (uint8_t)(q->txn >> 8);
++	q->out[3] = (uint8_t)q->id;
++	q->out[4] = (uint8_t)(q->id >> 8);
++	q->out[5] = (uint8_t)(q->n - 7);
++	q->out[6] = (uint8_t)((q->n - 7) >> 8);
++	(void)link_send(q->from->to, q->from->node, q->from->port, q->out, q->n);
++}
++
++/* ---- the saved data of the modem, on a copy in memory ---- */
++
++#define SECTOR          512u
++#define SHARED          0x200000u       /* the modem reads and writes here, and says what is where */
++#define SHARED_GUARD    PAGE_SIZE
++
++static struct {
++	const char *path, *part;
++	uint8_t *copy;
++	uint32_t size, opened;
++	uint64_t read, written;
++} saved[] = {
++	{ "/boot/modem_fs1", "modemst1", NULL, 0, 0, 0, 0 },
++	{ "/boot/modem_fs2", "modemst2", NULL, 0, 0, 0, 0 },
++	{ "/boot/modem_fsg", "fsg", NULL, 0, 0, 0, 0 },
++	{ "/boot/modem_fsc", "fsc", NULL, 0, 0, 0, 0 },
++};
++#define SAVED           (sizeof(saved) / sizeof(saved[0]))
++
++static struct {
++	uint8_t *va;
++	uint64_t pa;
++	bool given;
++} shared;
++
++static int
++saved_load(void)
++{
++	for (unsigned i = 0; i < SAVED; ++i) {
++		uint64_t blocks = cepheus_part_blocks(saved[i].part);
++		if (blocks == 0 || blocks > 0x2000) {
++			RF_LOG("%s: not found, or an odd size\n", saved[i].part);
++			return ENOENT;
++		}
++		saved[i].size = (uint32_t)blocks * 4096;
++		if (!saved[i].copy && !(saved[i].copy = memory(saved[i].size))) {
++			return ENOMEM;
++		}
++		for (uint32_t b = 0; b < blocks; b += 256) {
++			int error = cepheus_part_read(saved[i].part, b, MIN(256u, (uint32_t)blocks - b), saved[i].copy + b * 4096);
++			if (error) {
++				RF_LOG("%s: cannot be read (%d)\n", saved[i].part, error);
++				return error;
++			}
++		}
++	}
++	RF_LOG("the saved data of the modem is copied to memory; what it writes stays there\n");
++	return 0;
++}
++
++/* Two mebibytes for this processor and the modem, with a page of nobody at each side. They are never taken back. */
++static int
++shared_make(void)
++{
++	vm_offset_t va = 0;
++
++	if (!shared.va) {
++		if (kmem_alloc_contig(kernel_map, &va, SHARED + 2 * SHARED_GUARD, PAGE_MASK, (ppnum_t)atop(0xffffffffu), 0,
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++			RF_LOG("no memory to share with the modem\n");
++			return ENOMEM;
++		}
++		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)va);
++		if (!pn) {
++			return ENOMEM;
++		}
++		shared.va = (uint8_t *)va + SHARED_GUARD;
++		shared.pa = ptoa_64(pn) + SHARED_GUARD;
++	}
++	return 0;
++}
++
++static bool
++saved_move(uint32_t file, bool write, uint32_t sector, uint32_t where, uint32_t sectors)
++{
++	uint64_t at = (uint64_t)sector * SECTOR, len = (uint64_t)sectors * SECTOR, off = where;
++
++	if (off >= shared.pa) {
++		off -= shared.pa;                       /* some firmwares give the address, others the distance */
++	}
++	if (at > saved[file].size || len > saved[file].size - at || off > SHARED || len > SHARED - off) {
++		RF_LOG("%s: outside: sector %u, %u sectors, at 0x%x\n", saved[file].part, sector, sectors, where);
++		return false;
++	}
++	if (len == 0) {
++		return true;
++	}
++	if (write) {
++		flush_dcache64((addr64_t)(shared.pa + off), (unsigned)len, TRUE);       /* forget old lines */
++		memcpy(saved[file].copy + at, shared.va + off, (size_t)len);
++		saved[file].written += len;
++	} else {
++		memcpy(shared.va + off, saved[file].copy + at, (size_t)len);
++		flush_dcache64((addr64_t)(shared.pa + off), (unsigned)len, TRUE);
++		__asm__ volatile ("dsb sy" ::: "memory");
++		saved[file].read += len;
++	}
++	return true;
++}
++
++static uint32_t
++saved_vector(const struct qmi *q)
++{
++	uint32_t file = qmi_number(q, 1, SAVED), write = qmi_number(q, 2, 2), len;
++	const uint8_t *v = qmi_field(q, 3, &len);
++
++	if (file >= SAVED || !saved[file].opened || write > 1 || !v || !shared.given) {
++		return QMI_MALFORMED;
++	}
++	for (unsigned bytes = 1; bytes <= 4; bytes *= 2) {       /* the count comes first, of 1 byte in the known firmwares */
++		if (len < bytes || (len - bytes) % 12 != 0 || get(v, bytes) != (len - bytes) / 12) {
++			continue;
++		}
++		for (const uint8_t *e = v + bytes; e < v + len; e += 12) {
++			if (!saved_move(file, write != 0, get(e, 4), get(e + 4, 4), get(e + 8, 4))) {
++				return QMI_INTERNAL;
++			}
++		}
++		return QMI_OK;
++	}
++	return QMI_MALFORMED;
++}
++
++static void
++saved_message(struct qmi *q)
++{
++	uint32_t len, i;
++	const uint8_t *path;
++
++	switch (q->id) {
++	case 1:                                         /* open */
++		path = qmi_field(q, 1, &len);
++		for (i = 0; path && i < SAVED; ++i) {
++			uint32_t n = (uint32_t)strlen(saved[i].path);
++			if ((len == n || (len > n && path[n] == 0)) && memcmp(path, saved[i].path, n) == 0) {
++				break;
++			}
++		}
++		if (!path || i == SAVED) {
++			RF_LOG("the modem opens a file that we do not have\n");
++			qmi_begin(q, QMI_INTERNAL);
++			break;
++		}
++		if (saved[i].opened++ == 0) {
++			RF_LOG("the modem opens %s\n", saved[i].part);
++		}
++		qmi_begin(q, QMI_OK);
++		qmi_add(q, 0x10, i, 4);
++		break;
++	case 2:                                         /* close */
++		qmi_begin(q, QMI_OK);
++		break;
++	case 3:                                         /* read or write */
++		qmi_begin(q, saved_vector(q));
++		break;
++	case 4:                                         /* the memory that both see */
++		len = qmi_number(q, 2, 0);
++		if (len == 0 || len > SHARED) {
++			qmi_begin(q, QMI_NO_MEMORY);
++			break;
++		}
++		if (!shared.given) {
++			int error = cepheus_modem_share(shared.pa, SHARED);
++			if (error) {
++				qmi_begin(q, QMI_NO_MEMORY);
++				break;
++			}
++			shared.given = true;
++			RF_LOG("%u KiB at 0x%llx shared with the modem\n", SHARED / 1024, shared.pa);
++		}
++		qmi_begin(q, QMI_OK);
++		qmi_add(q, 0x10, shared.pa, 8);
++		break;
++	case 5:                                         /* errors of the disk: none */
++		qmi_begin(q, QMI_OK);
++		qmi_add(q, 0x10, 0, 1);
++		break;
++	default:
++		qmi_begin(q, QMI_UNSUPPORTED);
++		break;
++	}
++	qmi_end(q);
++}
++
++/* ---- which process of the modem gives which service, from the .jsn files of its partition ---- */
++
++#define DOMAINS         24u
++#define NAME            64u
++
++static struct {
++	char service[NAME], domain[NAME];
++	uint32_t instance;
++} domains[DOMAINS];
++static unsigned domains_n;
++
++/* The value that follows "key" after p. These files are small and flat: no more of JSON is needed. */
++static const char *
++text_value(const char *p, const char *key, char *out, uint32_t size)
++{
++	uint32_t n = 0;
++
++	if (!p || !(p = strnstr(p, key, strlen(p)))) {
++		return NULL;
++	}
++	p += strlen(key);
++	while (*p == ' ' || *p == ':' || *p == '\t') {
++		++p;
++	}
++	bool quoted = *p == '"';
++	p += quoted;
++	while (*p && (quoted ? *p != '"' : *p >= '0' && *p <= '9') && n + 1 < size) {
++		out[n++] = *p++;
++	}
++	out[n] = 0;
++	return n ? p : NULL;
++}
++
++static uint32_t
++decimal(const char *p)
++{
++	uint32_t v = 0;
++
++	while (*p >= '0' && *p <= '9' && v < 100000000u) {
++		v = v * 10 + (uint32_t)(*p++ - '0');
++	}
++	return v;
++}
++
++static int
++domains_load(void)
++{
++	static const char *const files[] = { "modemr.jsn", "modemuw.jsn" };
++	static char text[4096];
++	char a[20], b[20], c[20], n[12];
++
++	domains_n = 0;
++	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
++		struct cepheus_fw_file f;
++		int error = cepheus_fw_find(files[i], &f);
++		if (error == 0 && f.size < sizeof(text)) {
++			error = cepheus_fw_read(&f, 0, text, f.size);
++		} else if (error == 0) {
++			error = EFBIG;
++		}
++		if (error) {
++			RF_LOG("%s: %d\n", files[i], error);
++			return error;
++		}
++		text[f.size] = 0;
++		if (!text_value(text, "\"soc\"", a, sizeof(a)) || !text_value(text, "\"domain\"", b, sizeof(b)) ||
++		    !text_value(text, "\"subdomain\"", c, sizeof(c)) || !text_value(text, "\"qmi_instance_id\"", n, sizeof(n))) {
++			RF_LOG("%s: not understood\n", files[i]);
++			return EFTYPE;
++		}
++		char provider[30], service[30];
++		const char *p = text;
++		while (domains_n < DOMAINS && (p = text_value(p, "\"provider\"", provider, sizeof(provider))) != NULL &&
++		    (p = text_value(p, "\"service\"", service, sizeof(service))) != NULL) {
++			(void)snprintf(domains[domains_n].service, NAME, "%s/%s", provider, service);
++			(void)snprintf(domains[domains_n].domain, NAME, "%s/%s/%s", a, b, c);
++			domains[domains_n].instance = decimal(n);
++			RF_LOG("%s is in %s (%u)\n", domains[domains_n].service, domains[domains_n].domain, domains[domains_n].instance);
++			++domains_n;
++		}
++	}
++	return domains_n ? 0 : EFTYPE;
++}
++
++static void
++domains_message(struct qmi *q)
++{
++	uint32_t len, found = 0;
++	const uint8_t *name = qmi_field(q, 1, &len);
++	uint8_t list[QMI_MAX - 64];
++	uint32_t n = 1;
++
++	if (q->id == 0x24) {                            /* why a process of the modem ended */
++		uint32_t why_len;
++		const uint8_t *why = qmi_field(q, 2, &why_len);
++		RF_LOG("a process of the modem ended: %.*s: %.*s\n", (int)MIN(len, 64u), name ? (const char *)name : "",
++		    (int)MIN(why_len, 200u), why ? (const char *)why : "");
++		qmi_begin(q, QMI_OK);
++		qmi_end(q);
++		return;
++	}
++	if (q->id != 0x21 || !name) {
++		qmi_begin(q, q->id != 0x21 ? QMI_UNSUPPORTED : QMI_MALFORMED);
++		qmi_end(q);
++		return;
++	}
++	uint32_t skip = qmi_number(q, 0x10, 0);
++	list[0] = 0;
++	for (unsigned i = 0; i < domains_n; ++i) {
++		uint32_t s = (uint32_t)strlen(domains[i].service), d = (uint32_t)strlen(domains[i].domain);
++		if (len < s || memcmp(name, domains[i].service, s) != 0 || (len > s && name[s] != 0)) {
++			continue;
++		}
++		if (found++ < skip || n + 1 + d + 9 > sizeof(list)) {
++			continue;
++		}
++		list[n++] = (uint8_t)d;
++		memcpy(list + n, domains[i].domain, d);
++		n += d;
++		memcpy(list + n, &domains[i].instance, 4);
++		bzero(list + n + 4, 5);                 /* no more data about it */
++		n += 9;
++		++list[0];
++	}
++	RF_LOG("the modem asks where %.*s is: %u places\n", (int)MIN(len, 64u), (const char *)name, found);
++	qmi_begin(q, QMI_OK);
++	qmi_add(q, 0x10, found, 2);
++	qmi_add(q, 0x11, 1, 2);
++	const uint8_t head[3] = { 0x12, (uint8_t)n, (uint8_t)(n >> 8) };
++	qmi_bytes(q, head, sizeof(head));
++	qmi_bytes(q, list, n);
++	qmi_end(q);
++}
++
++/* ---- files ---- */
++
++#define FILES           32u
++#define FILES_TOTAL     0x1000000u      /* of the partition of the modem, in memory at a time */
++#define SAVE_MAX        0x20000u        /* one of the files that the modem saves; only in memory */
++#define TRANSFERS       12u
++#define BLOCK_MAX       1024u           /* with its headers it fits in the buffers that the modem keeps ready */
++#define FOLDER_READ     "/readonly/firmware/image/"
++#define FOLDER_SAVE     "/readwrite/"
++
++enum { F_READ = 1, F_WRITE = 2, F_DATA = 3, F_ACK = 4, F_ERROR = 5, F_OPTIONS = 6 };
++
++static struct {
++	char name[NAME];
++	uint8_t *data;
++	uint32_t size;
++	bool live, saved;
++} files[FILES];
++static uint32_t files_total;
++
++static struct {
++	bool live, write, last;
++	unsigned file;
++	uint32_t node, port;
++	uint32_t block, window;
++	uint32_t start, end;            /* the bytes asked for; when writing, start is where the next ones go */
++	uint32_t next, limit;           /* the next block, and the last one that can go before an answer */
++	uint64_t heard;
++} moves[TRANSFERS];
++
++static int
++file_piece(uint32_t off, const uint8_t *data, uint32_t len, void *arg)
++{
++	memcpy((uint8_t *)arg + off, data, len);
++	return 0;
++}
++
++/* The file, in memory. FILES: there is none. */
++static unsigned
++file_get(const char *path, bool write)
++{
++	char name[NAME];
++	unsigned i, empty = FILES;
++	bool save = strncmp(path, FOLDER_SAVE, sizeof(FOLDER_SAVE) - 1) == 0;
++	const char *p = path;
++
++	if (save) {
++		p += sizeof(FOLDER_SAVE) - 1;
++	} else if (strncmp(path, FOLDER_READ, sizeof(FOLDER_READ) - 1) == 0 && !write) {
++		for (const char *c = p; *c; ++c) {
++			p = *c == '/' ? c + 1 : p;
++		}
++	} else {
++		return FILES;
++	}
++	uint32_t n = (uint32_t)strlen(p);
++	if (n == 0 || n >= sizeof(name)) {
++		return FILES;
++	}
++	for (i = 0; i <= n; ++i) {
++		name[i] = !save && p[i] >= 'A' && p[i] <= 'Z' ? (char)(p[i] + 'a' - 'A') : p[i];
++	}
++	for (i = 0; i < FILES; ++i) {
++		if (files[i].live && files[i].saved == save && strcmp(files[i].name, name) == 0) {
++			if (write) {
++				files[i].size = 0;
++			}
++			return i;
++		}
++		if (!files[i].live && empty == FILES) {
++			empty = i;
++		}
++	}
++	if (empty == FILES || (save && !write)) {
++		return FILES;
++	}
++	uint32_t size = SAVE_MAX;
++	struct cepheus_fw_file f;
++	if (!save) {
++		if (cepheus_fw_find(name, &f) != 0 || f.size == 0 || f.size > FILES_TOTAL - files_total) {
++			return FILES;
++		}
++		size = f.size;
++	}
++	uint8_t *data = memory(size);
++	if (!data) {
++		return FILES;
++	}
++	if (!save) {
++		static uint8_t *stage;
++		int error = ENOMEM;
++		if (stage || (stage = memory(0x40000))) {
++			error = cepheus_fw_stream(&f, size, stage, 0x40000, file_piece, data);
++		}
++		if (error) {
++			RF_LOG("%s cannot be read (%d)\n", name, error);
++			kmem_free(kernel_map, (vm_offset_t)data, round_page(size));
++			return FILES;
++		}
++		files_total += size;
++	}
++	memcpy(files[empty].name, name, n + 1);
++	files[empty].data = data;
++	files[empty].size = save ? 0 : size;
++	files[empty].saved = save;
++	files[empty].live = true;
++	return empty;
++}
++
++static void
++file_word(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v >> 8);                       /* this protocol puts the high byte first */
++	p[1] = (uint8_t)v;
++}
++
++static void
++file_answer(uint32_t from, uint32_t node, uint32_t port, uint32_t what, uint32_t number, const char *text)
++{
++	uint8_t b[64];
++	uint32_t n = text ? (uint32_t)strlen(text) + 1 : 0;
++
++	file_word(b, what);
++	file_word(b + 2, number);
++	if (n) {
++		memcpy(b + 4, text, n);
++	}
++	(void)link_send(from, node, port, b, 4 + n);
++}
++
++/* The next string of the request; NULL if there is none complete. */
++static const char *
++file_text(const uint8_t *data, uint32_t len, uint32_t *at)
++{
++	uint32_t from = *at;
++
++	while (*at < len && data[*at] != 0) {
++		++*at;
++	}
++	if (*at >= len) {
++		return NULL;
++	}
++	++*at;
++	return (const char *)data + from;
++}
++
++static void
++file_request(const struct link_from *from, const uint8_t *data, uint32_t len, bool write)
++{
++	static uint8_t out[512];
++	uint32_t at = 2, n = 2, bytes = 0, seek = 0, options = 0;
++	unsigned i, slot = TRANSFERS;
++
++	const char *path = file_text(data, len, &at);
++	if (!path || !file_text(data, len, &at)) {      /* and the mode, always "octet" */
++		file_answer(PORT_FILES, from->node, from->port, F_ERROR, 4, "odd request");
++		return;
++	}
++	for (i = 0; i < TRANSFERS; ++i) {
++		if (moves[i].live && moves[i].node == from->node && moves[i].port == from->port) {
++			moves[i].live = false;                  /* it asks again: the old answer was lost */
++		}
++		if (!moves[i].live) {
++			slot = i;
++		}
++	}
++	unsigned file = file_get(path, write);
++	RF_LOG("the modem %s %.100s: %s\n", write ? "saves (in memory)" : "reads", path, file == FILES ? "NOT FOUND" : "ok");
++	if (file == FILES || slot == TRANSFERS) {
++		file_answer(PORT_FILES, from->node, from->port, F_ERROR, file == FILES ? 1 : 0, file == FILES ? "not found" : "busy");
++		return;
++	}
++	bzero(&moves[slot], sizeof(moves[slot]));
++	moves[slot].block = 512;
++	moves[slot].window = 1;
++	file_word(out, F_OPTIONS);
++	for (;;) {
++		char value[16];
++		const char *key = file_text(data, len, &at), *asked = key ? file_text(data, len, &at) : NULL;
++		if (!asked) {
++			break;
++		}
++		uint32_t v = decimal(asked);
++		if (strcmp(key, "blksize") == 0) {
++			moves[slot].block = v = MAX(8u, MIN(v, BLOCK_MAX));
++		} else if (strcmp(key, "wsize") == 0) {
++			moves[slot].window = v = MAX(1u, MIN(v, 64u));
++		} else if (strcmp(key, "tsize") == 0 && !write) {
++			v = files[file].size;
++		} else if (strcmp(key, "rsize") == 0) {
++			bytes = v;
++		} else if (strcmp(key, "seek") == 0) {
++			seek = v;
++		} else if (strcmp(key, "timeoutms") != 0 && strcmp(key, "tsize") != 0) {
++			continue;                               /* what is not repeated in the answer is not accepted */
++		}
++		uint32_t k = (uint32_t)strlen(key) + 1, m = (uint32_t)snprintf(value, sizeof(value), "%u", v) + 1;
++		if (n + k + m > sizeof(out)) {
++			break;
++		}
++		memcpy(out + n, key, k);
++		memcpy(out + n + k, value, m);
++		n += k + m;
++		++options;
++	}
++	uint32_t size = write ? SAVE_MAX : files[file].size;
++	moves[slot].start = MIN(seek, size);
++	moves[slot].end = bytes && bytes < size - moves[slot].start ? moves[slot].start + bytes : size;
++	moves[slot].file = file;
++	moves[slot].write = write;
++	moves[slot].node = from->node;
++	moves[slot].port = from->port;
++	moves[slot].next = 1;
++	moves[slot].limit = options ? 0 : moves[slot].window;
++	moves[slot].heard = link_ms();
++	moves[slot].live = true;
++	if (options) {
++		(void)link_send(PORT_TRANSFER + slot, from->node, from->port, out, n);
++	} else if (write) {
++		file_answer(PORT_TRANSFER + slot, from->node, from->port, F_ACK, 0, NULL);
++	}
++}
++
++/* A packet for a transfer already open. */
++static void
++file_packet(unsigned i, const struct link_from *from, const uint8_t *data, uint32_t len)
++{
++	uint32_t what = (uint32_t)data[0] << 8 | data[1], number = (uint32_t)data[2] << 8 | data[3];
++
++	if (!moves[i].live || moves[i].node != from->node || moves[i].port != from->port) {
++		return;
++	}
++	moves[i].heard = link_ms();
++	if (what == F_ERROR) {
++		moves[i].live = false;                          /* also its normal way to end after asking only for the size */
++		RF_LOG("the modem leaves %s at block %u (%u)\n", files[moves[i].file].name, moves[i].next - 1, number);
++	} else if (what == F_ACK && !moves[i].write) {
++		/* only 16 bits of the block number travel: it is the last one sent or one shortly before */
++		uint32_t sent = moves[i].next - 1, behind = (sent - number) & 0xffffu;
++		if (behind > sent) {
++			return;
++		}
++		if (behind == 0 && moves[i].last) {
++			moves[i].live = false;
++			RF_LOG("%s: sent, %u blocks\n", files[moves[i].file].name, sent);
++			return;
++		}
++		moves[i].next = sent - behind + 1;
++		moves[i].limit = sent - behind + moves[i].window;
++		moves[i].last = false;
++	} else if (what == F_DATA && moves[i].write) {
++		uint32_t n = len - 4;
++		if (number == (moves[i].next & 0xffffu)) {
++			if (n > moves[i].block || n > SAVE_MAX - moves[i].start) {
++				file_answer(from->to, from->node, from->port, F_ERROR, 3, "too long");
++				moves[i].live = false;
++				return;
++			}
++			memcpy(files[moves[i].file].data + moves[i].start, data + 4, n);
++			moves[i].start += n;
++			files[moves[i].file].size = MAX(files[moves[i].file].size, moves[i].start);
++			++moves[i].next;
++			moves[i].last = n < moves[i].block;
++		} else if (number != ((moves[i].next - 1) & 0xffffu)) {
++			return;                                 /* neither the next nor the last one again */
++		}
++		file_answer(from->to, from->node, from->port, F_ACK, number, NULL);
++	}
++}
++
++/* ---- from the link ---- */
++
++void
++rfs_packet(const struct link_from *from, const uint8_t *data, uint32_t len)
++{
++	if (from->to == PORT_FILES || (from->to >= PORT_TRANSFER && from->to < PORT_TRANSFER + TRANSFERS)) {
++		uint32_t what = len >= 4 ? (uint32_t)data[0] << 8 | data[1] : 0;
++		if (from->to != PORT_FILES && what) {
++			file_packet(from->to - PORT_TRANSFER, from, data, len);
++		} else if (what == F_READ || what == F_WRITE) {
++			file_request(from, data, len, what == F_WRITE);
++		}
++		return;
++	}
++	if ((from->to != PORT_DATA && from->to != PORT_DOMAINS) || len < 7 || data[0] != 0 || get(data + 5, 2) > len - 7) {
++		return;
++	}
++	struct qmi q;
++	q.from = from;
++	q.txn = get(data + 1, 2);
++	q.id = get(data + 3, 2);
++	q.fields = data + 7;
++	q.len = get(data + 5, 2);
++	q.n = 0;
++	if (from->to == PORT_DATA) {
++		saved_message(&q);
++	} else {
++		domains_message(&q);
++	}
++}
++
++void
++rfs_gone(uint32_t node, uint32_t port, bool all_ports)
++{
++	for (unsigned i = 0; i < TRANSFERS; ++i) {
++		if (moves[i].node == node && (all_ports || moves[i].port == port)) {
++			moves[i].live = false;
++		}
++	}
++}
++
++bool
++rfs_poll(void)
++{
++	bool busy = false;
++	uint8_t b[4 + BLOCK_MAX];
++
++	for (unsigned i = 0; i < TRANSFERS; ++i) {
++		/* the queue keeps room for the answers to other questions */
++		while (moves[i].live && !moves[i].write && !moves[i].last && moves[i].next <= moves[i].limit && link_room() > 8) {
++			uint64_t at = moves[i].start + (uint64_t)(moves[i].next - 1) * moves[i].block;
++			uint32_t n = at >= moves[i].end ? 0 : (uint32_t)MIN(moves[i].end - at, moves[i].block);
++			file_word(b, F_DATA);
++			file_word(b + 2, moves[i].next);
++			if (n) {
++				memcpy(b + 4, files[moves[i].file].data + at, n);
++			}
++			if (!link_send(PORT_TRANSFER + i, moves[i].node, moves[i].port, b, 4 + n)) {
++				break;
++			}
++			moves[i].last = n < moves[i].block;             /* a short one, even empty, is the end */
++			++moves[i].next;
++			busy = true;
++		}
++		if (moves[i].live && link_ms() - moves[i].heard > 15000) {
++			moves[i].live = false;
++			if (!moves[i].write || !moves[i].last) {
++				RF_LOG("%s: the modem went silent at block %u\n", files[moves[i].file].name, moves[i].next - 1);
++			}
++		}
++	}
++	return busy;
++}
++
++int
++rfs_prepare(void)
++{
++	int error = domains_load();
++
++	if (error == 0) {
++		error = saved_load();
++	}
++	return error ? error : shared_make();
++}
++
++void
++rfs_show(void)
++{
++	for (unsigned i = 0; i < SAVED; ++i) {
++		RF_LOG("%s: read %llu KiB, written %llu KiB, only in memory\n", saved[i].part, saved[i].read / 1024, saved[i].written / 1024);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_CEPHEUS */
+diff --git a/bsd/dev/cepheus_rpmh.c b/bsd/dev/cepheus_rpmh.c
+index 1ceed01..f7c887e 100644
+--- a/bsd/dev/cepheus_rpmh.c
++++ b/bsd/dev/cepheus_rpmh.c
+@@ -53,7 +53,29 @@ static vm_offset_t rh_rsc, rh_tcs, rh_dict, rh_db;
+ static uint32_t rh_db_size;
+ static unsigned rh_ncpt;
+ static unsigned rh_lock;
+-static bool rh_poisoned;
++static bool rh_poisoned;                /* no slot left */
++static uint32_t rh_bad;                 /* slots with a request that did not end well: not used again until the restart */
++
++/* The touch panel votes too. One request takes a tenth of a second at most, so waiting for a second is plenty. */
++static bool
++rh_take(void)
++{
++	for (unsigned ms = 0; __atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE); ++ms) {
++		if (ms == 1000) {
++			printf("CEPHEUS RPMH: busy for a second\n");
++			return false;
++		}
++		cepheus_modem_pause(1);
++	}
++	return true;
++}
++
++static void
++rh_mark(uint32_t bit, bool bad)
++{
++	rh_bad = bad ? rh_bad | bit : rh_bad & ~bit;
++	rh_poisoned = rh_bad == (1u << RH_ACTIVE_N) - 1u;
++}
+ 
+ static uint32_t
+ rh_read(vm_offset_t base, uint32_t off)
+@@ -231,7 +253,7 @@ cepheus_rpmh_show(const char *res)
+ 	for (unsigned i = 0; i < 8 && res[i]; ++i) {
+ 		key[i / 4] |= (uint32_t)(uint8_t)res[i] << (8u * (i % 4));
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_take()) {
+ 		return EBUSY;
+ 	}
+ 	if (!rh_db) {
+@@ -311,7 +333,7 @@ rh_send(uint32_t address, unsigned n, const uint32_t *offsets, const uint32_t *v
+ 				return EBUSY;
+ 			}
+ 		}
+-		if (chosen < 0 && rh_free(t)) {
++		if (chosen < 0 && !(rh_bad & (1u << t)) && rh_free(t)) {
+ 			chosen = (int)t;
+ 		}
+ 	}
+@@ -327,18 +349,18 @@ rh_send(uint32_t address, unsigned n, const uint32_t *offsets, const uint32_t *v
+ 	}
+ 	/* Only this TCS's source is masked. Other sources/CPU IRQs remain intact. */
+ 	if (!rh_sync(RH_IRQ_EN, irq_en & ~bit)) {
+-		rh_poisoned = true;
++		rh_mark(bit, true);
+ 		return EIO;
+ 	}
+ 	if (!rh_free(t)) {
+ 		/* No payload was touched. Do not acknowledge somebody else's IRQ. */
+ 		if (!rh_sync(RH_IRQ_EN, (rh_read(rh_tcs, RH_IRQ_EN) & ~bit) | (irq_en & bit))) {
+-			rh_poisoned = true;
++			rh_mark(bit, true);
+ 		}
+ 		return EBUSY;
+ 	}
+ 	/* From here an uncertain write/timeout quarantines our slot for this boot. */
+-	rh_poisoned = true;
++	rh_mark(bit, true);
+ 	printf("CEPHEUS RPMH: TCS%u ACTIVE %#x: %u commands, first value %u, irq-enable=%#x\n", t, address, n, values[0], irq_en);
+ 	for (unsigned c = 0; c < n; ++c) {
+ 		uint32_t cmd = b + c * RH_CMD_STRIDE;
+@@ -389,7 +411,7 @@ rh_send(uint32_t address, unsigned n, const uint32_t *offsets, const uint32_t *v
+ 	    !rh_sync(RH_IRQ_EN, (rh_read(rh_tcs, RH_IRQ_EN) & ~bit) | (irq_en & bit))) {
+ 		return EIO;
+ 	}
+-	rh_poisoned = false;
++	rh_mark(bit, false);
+ 	printf("CEPHEUS RPMH: %#x ACTIVE vote complete (rail voltage requires hardware verification)\n", address);
+ 	return 0;
+ }
+@@ -460,7 +482,7 @@ cepheus_rpmh_wifi_vote(const char *res, bool on)
+ 	if (i == sizeof(known) / sizeof(known[0]) || (!on && strcmp(res, "mss.lvl") != 0)) {
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_take()) {
+ 		return EBUSY;
+ 	}
+ 	int error = rh_poisoned ? EIO : rh_map();
+diff --git a/bsd/dev/cepheus_wlan.c b/bsd/dev/cepheus_wlan.c
+index 0a4f16f..0875ce3 100644
+--- a/bsd/dev/cepheus_wlan.c
++++ b/bsd/dev/cepheus_wlan.c
+@@ -132,6 +132,36 @@ wl_show_parts(void)
+ 	}
+ }
+ 
++static const struct wl_part *
++wl_part(const char *name)
++{
++	for (unsigned i = 0; i < WL_PARTS; ++i) {
++		if (wl_parts[i].found && strcmp(wl_parts[i].name, name) == 0) {
++			return &wl_parts[i];
++		}
++	}
++	return NULL;
++}
++
++uint64_t
++cepheus_part_blocks(const char *name)
++{
++	const struct wl_part *p = wl_part(name);
++
++	return p ? p->blocks : 0;
++}
++
++int
++cepheus_part_read(const char *name, uint64_t block, uint32_t count, void *out)
++{
++	const struct wl_part *p = wl_part(name);
++
++	if (!p || count == 0 || count > 256 || block > p->blocks || count > p->blocks - block) {
++		return EINVAL;
++	}
++	return cepheus_ufs_read_lun(p->lun, p->first + block, count, out);
++}
++
+ /* ---- the FAT volume of the modem partition, read only ---- */
+ 
+ static struct {
+@@ -698,6 +728,6 @@ cepheus_wlan_console(const char *line)
+ 			return;
+ 		}
+ 	}
+-	printf("CEPHEUS WLAN: read only: parts | fw | power | smem | smmu | check | tz | state; they act: radio on | modem on | modem off\n");
++	printf("CEPHEUS WLAN: read only: parts | fw | power | smem | smmu | check | tz | state; they act: radio on | modem on | net on | modem off\n");
+ }
+ #endif /* ARM64_BOARD_CONFIG_CEPHEUS */
+diff --git a/bsd/dev/cepheus_wlan.h b/bsd/dev/cepheus_wlan.h
+index f372100..4cc3876 100644
+--- a/bsd/dev/cepheus_wlan.h
++++ b/bsd/dev/cepheus_wlan.h
+@@ -4,6 +4,23 @@
+ #include <stdint.h>
+ #include <stdbool.h>
+ 
++/* Memory shared with other processors: whole words and in order. */
++static inline uint32_t
++md_rd(uintptr_t va)
++{
++	uint32_t v = *(volatile uint32_t *)va;
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++md_wr(uintptr_t va, uint32_t v)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)va = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
+ struct cepheus_fw_file {
+ 	uint32_t cluster, size;
+ };
+@@ -16,6 +33,10 @@ int cepheus_fw_read(const struct cepheus_fw_file *f, uint32_t off, void *out, ui
+ int cepheus_fw_stream(const struct cepheus_fw_file *f, uint32_t len, uint8_t *buf, uint32_t bufsize,
+     int (*sink)(uint32_t off, const uint8_t *data, uint32_t len, void *arg), void *arg);
+ 
++/* The other partitions of the Wi-Fi and the modem, only to read: 0 blocks of 4096 if there is no such partition. */
++uint64_t cepheus_part_blocks(const char *name);
++int cepheus_part_read(const char *name, uint64_t block, uint32_t count, void *out);
++
+ /* cepheus_ufs.c */
+ int cepheus_ufs_read_lun(uint8_t lun, uint64_t block, uint32_t count, void *out);
+ 
+@@ -25,5 +46,9 @@ int cepheus_rpmh_wifi_vote(const char *res, bool on);
+ 
+ /* cepheus_modem.c */
+ bool cepheus_modem_busy(void);
++uintptr_t cepheus_smem_item(uint32_t item, uint32_t create, uint32_t *size);    /* create: bytes, or 0 to only look; 0: no */
++void cepheus_smem_ring(unsigned bell);
++void cepheus_modem_pause(int ms);
++int cepheus_modem_share(uint64_t pa, uint64_t size);    /* the modem can use it too, from now until the restart */
+ bool cepheus_modem_console(const char *line);   /* false: not one of its commands */
+ #endif /* CEPHEUS_WLAN_H */
