@@ -1,0 +1,102 @@
+diff --git a/bsd/dev/cepheus_modem.c b/bsd/dev/cepheus_modem.c
+index a85dd9d..7a5e00d 100644
+--- a/bsd/dev/cepheus_modem.c
++++ b/bsd/dev/cepheus_modem.c
+@@ -699,7 +699,7 @@ cepheus_modem_busy(void)
+ static int
+ md_check(void)
+ {
+-	static const char *const res[] = { "cx.lvl", "mss.lvl", "ldoa1", "ldoa7", "ldoc2", "ldoc11", "rfclka2" };
++	static const char *const res[] = { "mx.lvl", "cx.lvl", "mss.lvl", "ldoa1", "ldoa7", "ldoc2", "ldoc11", "rfclka2" };
+ 	struct md_area a;
+ 	uint32_t size;
+ 	unsigned bad = 0;
+@@ -777,7 +777,8 @@ md_run(void)
+ 		return;
+ 	}
+ 	md_used = true;
+-	if ((error = cepheus_rpmh_wifi_vote("cx.lvl", true)) != 0 || (error = cepheus_rpmh_wifi_vote("mss.lvl", true)) != 0) {
++	if ((error = cepheus_rpmh_wifi_vote("mx.lvl", true)) != 0 || (error = cepheus_rpmh_wifi_vote("cx.lvl", true)) != 0 ||
++	    (error = cepheus_rpmh_wifi_vote("mss.lvl", true)) != 0) {
+ 		MD_LOG("no power (%d)\n", error);
+ 		return;
+ 	}
+diff --git a/bsd/dev/cepheus_rpmh.c b/bsd/dev/cepheus_rpmh.c
+index dd85ed8..1ceed01 100644
+--- a/bsd/dev/cepheus_rpmh.c
++++ b/bsd/dev/cepheus_rpmh.c
+@@ -46,6 +46,7 @@ int cepheus_rpmh_vreg_enable(const char *res, unsigned mv);
+ #define RH_DB_MAX       0x100000u /* policy bound, not a DT size */
+ #define RH_ARC          3u
+ #define RH_VRM          4u
++#define RH_TURBO        384u     /* the level the phone's own device tree asks for to start the modem */
+ #define RH_TIMEOUT_US   100000u
+ 
+ static vm_offset_t rh_rsc, rh_tcs, rh_dict, rh_db;
+@@ -161,7 +162,7 @@ rh_map(void)
+ }
+ 
+ static int
+-rh_lookup(const char *res, unsigned kind, uint32_t *address, uint32_t *top)
++rh_lookup(const char *res, unsigned kind, uint32_t *address, uint32_t *turbo)
+ {
+ 	uint32_t key[2] = {0, 0};
+ 	for (unsigned i = 0; i < 8 && res[i]; ++i) {
+@@ -194,10 +195,14 @@ rh_lookup(const char *res, unsigned kind, uint32_t *address, uint32_t *top)
+ 				return EINVAL;
+ 			}
+ 			*address = addr;
+-			if (top) {                      /* a shared rail: the index of its highest level; unused ones are 0 */
+-				*top = 0;
++			if (turbo) {                    /* a shared rail: the index of its first level from "turbo" up, or its last one */
++				*turbo = 0;
+ 				for (uint32_t k = 0; !(data & 1u) && k < 16 && 2 * k + 2 <= len; ++k) {
+-					*top = rh_db16(data + 2 * k) ? k : *top;
++					uint32_t level = rh_db16(data + 2 * k);
++					*turbo = level ? k : *turbo;    /* unused ones are 0 */
++					if (level >= RH_TURBO) {
++						break;
++					}
+ 				}
+ 			}
+ 			++matches;
+@@ -431,7 +436,8 @@ out:
+ 
+ /*
+  * The votes of the modem and of the Wi-Fi chip, and nothing else. The voltages are the ones of the Mi 9 device tree (L11C: 3.0 to
+- * 3.312 V there). The two rails go to their highest level while the modem runs. Only the vote of mss.lvl, the modem's own rail,
++ * 3.312 V there). The three rails go to "turbo" while the modem runs: mx.lvl, the memories, has to be there before cx.lvl, the
++ * logic, which may be one level above it at most. Only the vote of mss.lvl, the modem's own rail,
+  * can be taken back: the rest feeds other parts of the phone too, and what they had voted before is not known.
+  */
+ int
+@@ -441,12 +447,12 @@ cepheus_rpmh_wifi_vote(const char *res, bool on)
+ 		const char *res;
+ 		unsigned kind, mv;
+ 	} known[] = {
+-		{ "cx.lvl", RH_ARC, 0 }, { "mss.lvl", RH_ARC, 0 },
++		{ "mx.lvl", RH_ARC, 0 }, { "cx.lvl", RH_ARC, 0 }, { "mss.lvl", RH_ARC, 0 },
+ 		{ "ldoa1", RH_VRM, 752 }, { "ldoa7", RH_VRM, 1800 }, { "ldoc2", RH_VRM, 1304 }, { "ldoc11", RH_VRM, 3104 },
+ 		{ "rfclka2", RH_VRM, 0 },
+ 	};
+ 	unsigned i = 0;
+-	uint32_t address = 0, top = 0;
++	uint32_t address = 0, turbo = 0;
+ 
+ 	while (i < sizeof(known) / sizeof(known[0]) && strcmp(res, known[i].res) != 0) {
+ 		++i;
+@@ -459,11 +465,11 @@ cepheus_rpmh_wifi_vote(const char *res, bool on)
+ 	}
+ 	int error = rh_poisoned ? EIO : rh_map();
+ 	if (!error) {
+-		error = rh_lookup(res, known[i].kind, &address, known[i].kind == RH_ARC ? &top : NULL);
++		error = rh_lookup(res, known[i].kind, &address, known[i].kind == RH_ARC ? &turbo : NULL);
+ 	}
+ 	if (!error && known[i].kind == RH_ARC) {
+-		const uint32_t offset = 0, value = on ? top : 0;
+-		error = on && !top ? ENODEV : rh_send(address, 1, &offset, &value);
++		const uint32_t offset = 0, value = on ? turbo : 0;
++		error = on && !turbo ? ENODEV : rh_send(address, 1, &offset, &value);
+ 	} else if (!error && known[i].mv) {
+ 		const uint32_t offsets[3] = {0, 8, 4};          /* voltage, mode (7: high power), enable */
+ 		const uint32_t values[3] = {known[i].mv, 7, 1};
