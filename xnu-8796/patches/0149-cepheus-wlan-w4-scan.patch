@@ -1,0 +1,1529 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 92ba5e8..07251a3 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -121,6 +121,7 @@ bsd/dev/cepheus_modem.c			standard
+ bsd/dev/cepheus_link.c			standard
+ bsd/dev/cepheus_rfs.c			standard
+ bsd/dev/cepheus_wlfw.c			standard
++bsd/dev/cepheus_radio.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/cepheus_link.c b/bsd/dev/cepheus_link.c
+index 4900957..f71953b 100644
+--- a/bsd/dev/cepheus_link.c
++++ b/bsd/dev/cepheus_link.c
+@@ -693,6 +693,7 @@ link_poll(void)
+ 	channel_step();
+ 	busy |= rfs_poll();
+ 	busy |= wlfw_poll();
++	busy |= radio_poll();
+ 	for (unsigned i = 0; i < QUEUE && !lk.broken && queue_step(); ++i) {
+ 		busy = true;
+ 	}
+@@ -707,5 +708,6 @@ link_show(void)
+ 	    lk.count, services_n);
+ 	rfs_show();
+ 	wlfw_show();
++	radio_show();
+ }
+ #endif /* ARM64_BOARD_CONFIG_CEPHEUS */
+diff --git a/bsd/dev/cepheus_link.h b/bsd/dev/cepheus_link.h
+index ecf20ae..5889105 100644
+--- a/bsd/dev/cepheus_link.h
++++ b/bsd/dev/cepheus_link.h
+@@ -1,5 +1,5 @@
+ /* Messages with the modem: cepheus_link.c carries them, cepheus_rfs.c answers what the modem asks,
+- * cepheus_wlfw.c asks the Wi-Fi firmware. */
++ * cepheus_wlfw.c asks the Wi-Fi firmware, and cepheus_radio.c talks with the radio itself. */
+ #ifndef CEPHEUS_LINK_H
+ #define CEPHEUS_LINK_H
+ #include <stdint.h>
+@@ -41,10 +41,18 @@ void rfs_packet(const struct link_from *from, const uint8_t *data, uint32_t len)
+ void rfs_gone(uint32_t node, uint32_t port, bool all_ports);
+ void rfs_show(void);
+ 
+-/* cepheus_wlfw.c: does nothing until it is prepared */
+-int wlfw_prepare(void);
++/* cepheus_wlfw.c: does nothing until it is prepared; scan: it does not stop at the calibration */
++int wlfw_prepare(bool scan);
+ bool wlfw_poll(void);
+ void wlfw_packet(const struct link_from *from, const uint8_t *data, uint32_t len);
+ void wlfw_gone(void);
++void wlfw_end(void);                    /* the modem fails or is going to stop: nothing more is asked or touched */
+ void wlfw_show(void);
++
++/* cepheus_radio.c */
++int radio_prepare(void);
++int radio_start(void);
++void radio_stop(void);
++bool radio_poll(void);
++void radio_show(void);
+ #endif /* CEPHEUS_LINK_H */
+diff --git a/bsd/dev/cepheus_modem.c b/bsd/dev/cepheus_modem.c
+index 377f1a5..c3bcb03 100644
+--- a/bsd/dev/cepheus_modem.c
++++ b/bsd/dev/cepheus_modem.c
+@@ -10,6 +10,7 @@
+  *   w net on 1    the same, but the numbers that we give to its partitions start at 1 and not at 0
+  *   w net on r    the same as "net on", with the power and the clock of the Wi-Fi chip from before the start
+  *   w wifi on     "net on r" and, when the Wi-Fi firmware answers, everything it needs to calibrate the radio (step W4)
++ *   w scan on     the same and then listen to the channels, three times, to see which networks there are; nothing is sent
+  *   w modem off   stop it
+  *
+  * With "modem on" it is stopped on purpose: it asks this processor for its saved data (step W3), and without an answer it gives up after
+@@ -979,7 +980,7 @@ md_undo(void)
+ }
+ 
+ static void
+-md_run(bool net, bool wifi)
++md_run(bool net, bool wifi, bool scan)
+ {
+ 	uint64_t r;
+ 	uint32_t flags, at, state = 0, node, port;
+@@ -988,7 +989,8 @@ md_run(bool net, bool wifi)
+ 	if (error) {
+ 		return;
+ 	}
+-	if (wifi && wlfw_prepare() != 0) {
++	if (wifi && (error = wlfw_prepare(scan)) != 0) {
++		MD_LOG("the Wi-Fi cannot be prepared (%d)\n", error);
+ 		return;
+ 	}
+ 	if (net && (error = link_prepare()) != 0) {
+@@ -1057,6 +1059,7 @@ md_run(bool net, bool wifi)
+ 				md_show_state();
+ 			}
+ 			if (state & P2P_FATAL) {
++				wlfw_end();
+ 				/* the text may come a little after the bit: listen and look again for a while */
+ 				bool told = md_show_reason();
+ 				for (unsigned i = 1; i <= 50; ++i) {
+@@ -1089,6 +1092,7 @@ md_run(bool net, bool wifi)
+ 	}
+ 	if (net) {
+ 		link_show();
++		wlfw_end();
+ 	}
+ 	if (!ready) {
+ 		MD_LOG("it never said that it is ready\n");
+@@ -1117,7 +1121,7 @@ md_radio(void)
+ 	return false;
+ }
+ 
+-enum { MD_DO_CHECK, MD_DO_TZ, MD_DO_RADIO, MD_DO_MODEM, MD_DO_NET, MD_DO_NET_1, MD_DO_NET_R, MD_DO_WIFI };
++enum { MD_DO_CHECK, MD_DO_TZ, MD_DO_RADIO, MD_DO_MODEM, MD_DO_NET, MD_DO_NET_1, MD_DO_NET_R, MD_DO_WIFI, MD_DO_SCAN };
+ 
+ /* These take seconds: not in the thread of the network. */
+ static void
+@@ -1134,7 +1138,7 @@ md_thread(void *what, __unused wait_result_t w)
+ 		(void)md_radio();
+ 		break;
+ 	case MD_DO_MODEM:
+-		md_run(false, false);
++		md_run(false, false, false);
+ 		break;
+ 	default:
+ 		rfs_first = (int)(uintptr_t)what == MD_DO_NET_1;
+@@ -1142,7 +1146,7 @@ md_thread(void *what, __unused wait_result_t w)
+ 			MD_LOG("without the power of the Wi-Fi chip there is no test\n");
+ 			break;
+ 		}
+-		md_run(true, (int)(uintptr_t)what == MD_DO_WIFI);
++		md_run(true, (int)(uintptr_t)what >= MD_DO_WIFI, (int)(uintptr_t)what == MD_DO_SCAN);
+ 		break;
+ 	}
+ 	MD_LOG("end\n");
+@@ -1183,6 +1187,8 @@ cepheus_modem_console(const char *line)
+ 		what = MD_DO_NET_R;
+ 	} else if (strcmp(line, "wifi on") == 0) {
+ 		what = MD_DO_WIFI;
++	} else if (strcmp(line, "scan on") == 0) {
++		what = MD_DO_SCAN;
+ 	} else {
+ 		return false;
+ 	}
+diff --git a/bsd/dev/cepheus_radio.c b/bsd/dev/cepheus_radio.c
+new file mode 100644
+index 0000000..f1dc759
+--- /dev/null
++++ b/bsd/dev/cepheus_radio.c
+@@ -0,0 +1,1180 @@
++/*
++ * Wi-Fi of the Mi 9, second half of step W4: talk with the radio and look for networks.
++ *
++ * From the bottom up:
++ *
++ *   SMMU     the unit that translates the addresses of the radio. It gets a table of its own where only 4 MiB exist: whatever the
++ *            radio or its firmware do, they cannot read or write the memory of iOS.
++ *   CE       copy engines: rings of descriptors in that memory, one for each kind of traffic and direction.
++ *   HTC      gives each service (commands, data) its place in the rings.
++ *   WMI      the commands and the news of the firmware: lists of fields with a tag and a length.
++ *   HTT      the path of the data. Without its ring the firmware does not pass on the beacons either.
++ *   the scan is passive on every channel: it only listens, nothing is sent over the air.
++ *
++ * There are no interrupts: the thread of the modem looks at the rings. While nothing moves it only reads memory, never the
++ * registers of the chip, which do not answer if the modem has failed.
++ *
++ * Names of networks are data of the owner of the phone and of the neighbours: the log shows the first two letters, and never
++ * the address of an access point.
++ *
++ * Written for this kernel from the facts of the hardware and of the protocols (registers, tags, order of the messages) as seen
++ * in Linux (ath10k, arm-smmu) and in ios-flame (github.com/TajSmales/ios-flame). No code was copied.
++ */
++#if defined(ARM64_BOARD_CONFIG_CEPHEUS)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <vm/pmap.h>
++#include <libkern/libkern.h>
++#include "cepheus_wlan.h"
++#include "cepheus_link.h"
++
++extern boolean_t pmap_valid_page(ppnum_t pn);
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++
++#define RD_LOG(...)     printf("CEPHEUS RADIO: " __VA_ARGS__)
++#define RD_WCOMB        0x6u            /* VM_WIMG_WCOMB: normal memory without cache; the radio does not see our caches */
++
++/* ---- the memory of the radio ---- */
++
++/* The region of the camera firmware in the device tree (0x8b700000, 5 MiB): out of the memory of iOS, and nothing loads it. */
++#define TABLES_PA       0x8b700000u     /* the two tables of the SMMU */
++#define POOL_PA         0x8b800000u     /* a multiple of 2 MiB */
++#define POOL_SIZE       0x00400000u
++#define POOL_IOVA       0xa0000000u     /* where the radio sees it: smmu_iova_base in the device tree */
++
++static vm_offset_t pool_va, tables_va;
++static uint32_t pool_next;
++
++/* Everything in the pool is named by its offset. */
++static uint32_t
++pool_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(pool_va + off);
++}
++
++static void
++pool_wr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(pool_va + off) = v;
++}
++
++static void
++pool_get(uint32_t off, void *out, uint32_t len)
++{
++	uint8_t *o = out;
++
++	for (uint32_t i = 0; i < len; i += 4) {
++		uint32_t w = pool_rd(off + i);
++		memcpy(o + i, &w, MIN(4u, len - i));
++	}
++}
++
++static void
++pool_put(uint32_t off, const void *data, uint32_t len)
++{
++	const uint8_t *d = data;
++
++	for (uint32_t i = 0; i < len; i += 4) {
++		uint32_t w = 0;
++		memcpy(&w, d + i, MIN(4u, len - i));
++		pool_wr(off + i, w);
++	}
++}
++
++/* Zeroed and aligned to 4 KiB. UINT32_MAX: there is no room. */
++#define NO_ROOM         UINT32_MAX
++
++static uint32_t
++pool_new(uint32_t size)
++{
++	if (size > POOL_SIZE - 0xfffu || ((size + 0xfffu) & ~0xfffu) > POOL_SIZE - pool_next) {
++		return NO_ROOM;
++	}
++	uint32_t off = pool_next;
++	size = (size + 0xfffu) & ~0xfffu;
++	pool_next += size;
++	for (uint32_t i = 0; i < size; i += 4) {
++		pool_wr(off + i, 0);
++	}
++	return off;
++}
++
++/* ---- SMMU ---- */
++
++#define SMMU_PA         0x15000000u
++#define SMMU_SIZE       0x00100000u
++#define SMMU_STREAM     0x640u          /* iommus = <&apps_smmu 0x640 1> */
++#define SMMU_MASK       0x1u
++
++static vm_offset_t smmu_va, smmu_bank;  /* smmu_bank: the registers of our bank, 0 until it is ready */
++
++static void
++smmu_table(void)
++{
++	volatile uint64_t *one = (volatile uint64_t *)tables_va, *two = one + 512;
++
++	for (unsigned i = 0; i < 1024; ++i) {
++		one[i] = 0;
++	}
++	/* 32 bits of address, tables of 4 KiB: four entries of 1 GiB, and under ours, blocks of 2 MiB */
++	one[POOL_IOVA >> 30] = (TABLES_PA + 0x1000u) | 3u;
++	for (uint32_t o = 0; o < POOL_SIZE; o += 0x200000u) {
++		/* block, attribute 0, everyone reads and writes, outer shareable, accessed, not global, no execution */
++		two[(POOL_IOVA + o) >> 21 & 511u] = (POOL_PA + o) | 1u | 1u << 6 | 2u << 8 | 1u << 10 | 1u << 11 | 3ull << 53;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static int
++smmu_open(void)
++{
++	uint64_t used[2] = { 0, 0 };
++	uint32_t group = UINT32_MAX, bank = UINT32_MAX;
++
++	if (smmu_bank) {
++		return 0;
++	}
++	if (!smmu_va && !(smmu_va = ml_io_map(SMMU_PA, SMMU_SIZE))) {
++		return ENOMEM;
++	}
++	uint32_t id0 = md_rd(smmu_va + 0x20), id1 = md_rd(smmu_va + 0x24);
++	uint32_t groups = MIN(id0 & 0xffu, 128u), banks = MIN(id1 & 0xffu, 128u);
++	uint32_t page = id1 >> 31 ? 0x10000u : 0x1000u, first = (2u << (id1 >> 28 & 7u)) * page;
++	vm_offset_t control = smmu_va + page;
++	for (uint32_t i = 0; i < groups; ++i) {
++		uint32_t match = md_rd(smmu_va + 0x800 + 4 * i), to = md_rd(smmu_va + 0xc00 + 4 * i);
++		if (!(match >> 31)) {
++			group = MIN(group, i);
++			continue;
++		}
++		if ((to >> 16 & 3u) == 0 && (to & 0xffu) < 128) {
++			used[(to & 0xffu) / 64] |= 1ull << (to & 63u);
++		}
++		if (((match ^ SMMU_STREAM) & 0x7fffu & ~(match >> 16 | SMMU_MASK)) == 0) {
++			RD_LOG("smmu: group %u already takes the Wi-Fi (0x%08x to 0x%08x): left alone\n", i, match, to);
++			return EBUSY;
++		}
++	}
++	for (uint32_t i = 0; i < banks && bank == UINT32_MAX; ++i) {
++		if (first + (i + 1) * page <= SMMU_SIZE && !(used[i / 64] >> (i & 63u) & 1u) && md_rd(control + 4 * i) == 0 &&
++		    !(md_rd(smmu_va + first + i * page) & 1u)) {
++			bank = i;
++		}
++	}
++	if (group == UINT32_MAX || bank == UINT32_MAX) {
++		RD_LOG("smmu: nothing free (%u groups, %u banks)\n", groups, banks);
++		return ENOSPC;
++	}
++	smmu_table();
++	vm_offset_t b = smmu_va + first + bank * page;
++	uint32_t asid = bank + 1;
++	md_wr(b, 0);
++	md_wr(control + 0x800 + 4 * bank, 1);           /* tables of 64 bits */
++	md_wr(control + 4 * bank, 0x1f300);             /* translate once; the type of memory comes from the table */
++	md_wr(b + 0x10, 7u << 15 | 1u << 4 | 1u);       /* TCR2: 36 bits of physical address, ASID of 16 */
++	md_wr(b + 0x30, 1u << 23 | 2u << 12 | 32u);     /* TCR: 32 bits, the walk without cache, no second half */
++	md_wr(b + 0x20, TABLES_PA);                     /* TTBR0 */
++	md_wr(b + 0x24, asid << 16);
++	md_wr(b + 0x28, 0);
++	md_wr(b + 0x2c, asid << 16);
++	md_wr(b + 0x38, 0x44);                          /* attribute 0: normal memory without cache */
++	md_wr(b + 0x3c, 0);
++	md_wr(b + 0x58, UINT32_MAX);                    /* forget old faults */
++	md_wr(b + 0x610, asid);                         /* and old translations */
++	md_wr(b + 0x7f0, 0);
++	for (unsigned i = 0; i < 100 && (md_rd(b + 0x7f4) & 1u); ++i) {
++		cepheus_modem_pause(1);
++	}
++	md_wr(b, 1u << 12 | 1u << 6 | 1u << 5 | 1u << 2 | 1u << 1 | 1u);        /* on, and faults are kept */
++	md_wr(smmu_va + 0xc00 + 4 * group, bank);
++	md_wr(smmu_va + 0x800 + 4 * group, 1u << 31 | SMMU_MASK << 16 | SMMU_STREAM);
++	uint32_t match = md_rd(smmu_va + 0x800 + 4 * group), to = md_rd(smmu_va + 0xc00 + 4 * group), on = md_rd(b);
++	bool ok = match == (1u << 31 | SMMU_MASK << 16 | SMMU_STREAM) && (to & 0x300ffu) == bank && (on & 1u) &&
++	    md_rd(b + 0x20) == TABLES_PA;
++	RD_LOG("smmu: group %u (0x%08x), bank %u (0x%08x), control 0x%08x, table 0x%08x: %s\n", group, match, bank, to, on,
++	    md_rd(b + 0x20), ok ? "ok" : "NOT as written");
++	if (!ok) {
++		md_wr(smmu_va + 0x800 + 4 * group, 0);
++		return EIO;
++	}
++	smmu_bank = b;
++	return 0;
++}
++
++static void
++smmu_show(void)
++{
++	if (smmu_bank) {
++		uint32_t fault = md_rd(smmu_bank + 0x58);
++		RD_LOG("smmu: faults 0x%08x, address 0x%x%08x, 0x%08x\n", fault, md_rd(smmu_bank + 0x64), md_rd(smmu_bank + 0x60),
++		    md_rd(smmu_bank + 0x68));
++	}
++}
++
++/* ---- the copy engines ---- */
++
++#define CHIP_PA         0x18800000u
++#define CE_AT           0x00240000u     /* their registers, 0x1000 each; then those of all of them */
++#define CE_SIZE         0x0000d000u
++#define CE_SHADOW_AT    0x00032000u     /* a copy of the "written" index of each source ring, that also wakes the chip up */
++#define CE_ALL          0x0000c000u
++#define ENGINES         12u
++#define BUFFER          2048u
++#define POSTED          32u             /* buffers waiting in each ring of arrival */
++#define SLOTS           64u             /* buffers of our own in each ring of departure, at most */
++
++/* The rings that Linux uses with this chip. The firmware has been told its half (cepheus_wlfw.c). */
++static const struct {
++	uint16_t out, out_bytes, in;    /* entries that we send, the longest one, entries that we receive */
++} ce_plan[ENGINES] = {
++	{ 16, 2048, 0 }, { 0, 2048, 512 }, { 0, 2048, 64 }, { 32, 2048, 0 }, { 2048, 256, 0 }, { 0, 512, 512 },
++	{ 0, 0, 0 }, { 2, 2048, 2 }, { 0, 2048, 128 }, { 0, 2048, 512 }, { 0, 2048, 512 }, { 0, 2048, 512 },
++};
++
++static struct {
++	uint32_t out, in, out_data, in_data;    /* offsets in the pool */
++	uint32_t out_wr, in_wr, in_rd;
++	uint32_t sent, received;
++} ce[ENGINES];
++static uint32_t ce_index;               /* where the chip writes how far it has got, one word for each engine */
++static vm_offset_t ce_va, ce_shadow;
++
++static bool
++ce_receives(uint32_t c)
++{
++	return ce_plan[c].in != 0 && c != 7;            /* 7 is a window for tests */
++}
++
++static bool
++ce_sends(uint32_t c)
++{
++	return c == 0 || c == 3 || c == 4;
++}
++
++static uint32_t
++ce_rd(uint32_t c, uint32_t reg)
++{
++	return md_rd(ce_va + 0x1000 * c + reg);
++}
++
++static void
++ce_wr(uint32_t c, uint32_t reg, uint32_t v)
++{
++	md_wr(ce_va + 0x1000 * c + reg, v);
++}
++
++/* A buffer for the next arrival. Always as many as POSTED, and they come back in order: each slot has its own. */
++static void
++ce_post(uint32_t c)
++{
++	uint32_t slot = ce[c].in_wr, d = ce[c].in + 16 * slot;
++
++	pool_wr(d, POOL_IOVA + ce[c].in_data + slot % POSTED * BUFFER);
++	pool_wr(d + 4, 0);
++	pool_wr(d + 8, 0);
++	pool_wr(d + 12, 0);
++	ce[c].in_wr = (slot + 1) & (ce_plan[c].in - 1u);
++}
++
++static int
++ce_open(void)
++{
++	bool room = (ce_index = pool_new(4 * ENGINES)) != NO_ROOM;
++
++	if (!ce_va && !(ce_va = ml_io_map(CHIP_PA + CE_AT, CE_SIZE))) {
++		return ENOMEM;
++	}
++	if (!ce_shadow && !(ce_shadow = ml_io_map(CHIP_PA + CE_SHADOW_AT, 0x1000))) {
++		return ENOMEM;
++	}
++	bzero(ce, sizeof(ce));
++	for (uint32_t c = 0; c < ENGINES; ++c) {
++		if (ce_plan[c].out) {
++			room = room && (ce[c].out = pool_new(16u * ce_plan[c].out)) != NO_ROOM;
++		}
++		if (ce_plan[c].in) {
++			room = room && (ce[c].in = pool_new(16u * ce_plan[c].in)) != NO_ROOM;
++		}
++		if (ce_sends(c)) {
++			room = room && (ce[c].out_data = pool_new(MIN(ce_plan[c].out, SLOTS) * ce_plan[c].out_bytes)) != NO_ROOM;
++		}
++		if (ce_receives(c)) {
++			room = room && (ce[c].in_data = pool_new(POSTED * BUFFER)) != NO_ROOM;
++		}
++	}
++	if (!room) {
++		return ENOSPC;
++	}
++	md_wr(ce_va + CE_ALL + 4, POOL_IOVA + ce_index);
++	md_wr(ce_va + CE_ALL + 8, 0);
++	for (uint32_t c = 0; c < ENGINES; ++c) {
++		ce_wr(c, 0x18, ce_rd(c, 0x18) | 1u << 19);      /* write the index in memory */
++	}
++	for (uint32_t c = 0; c < ENGINES; ++c) {
++		if (ce_plan[c].out) {
++			ce[c].out_wr = ce_rd(c, 0x3c) & (ce_plan[c].out - 1u);
++			ce_wr(c, 0x00, POOL_IOVA + ce[c].out);
++			ce_wr(c, 0x04, 0);
++			ce_wr(c, 0x08, ce_plan[c].out);
++			ce_wr(c, 0x18, (ce_rd(c, 0x18) & ~(1u << 17 | 0xffffu)) | ce_plan[c].out_bytes);
++			ce_wr(c, 0x4c, ce_plan[c].out);         /* marks to warn at: none low, the high one at the end */
++		}
++		if (ce_plan[c].in) {
++			ce[c].in_rd = ce_rd(c, 0x48) & (ce_plan[c].in - 1u);
++			ce[c].in_wr = ce_rd(c, 0x40) & (ce_plan[c].in - 1u);
++			if (ce[c].in_rd != ce[c].in_wr) {
++				RD_LOG("engine %u was left half way (%u %u)\n", c, ce[c].in_rd, ce[c].in_wr);
++			}
++			ce_wr(c, 0x0c, POOL_IOVA + ce[c].in);
++			ce_wr(c, 0x10, ce_rd(c, 0x10) & ~0x1fu);
++			ce_wr(c, 0x14, ce_plan[c].in);
++			ce_wr(c, 0x18, ce_rd(c, 0x18) & ~(1u << 18));
++			ce_wr(c, 0x50, ce_plan[c].in);
++		}
++	}
++	for (uint32_t c = 0; c < ENGINES; ++c) {
++		if (ce_receives(c)) {
++			for (uint32_t i = 0; i < POSTED; ++i) {
++				ce_post(c);
++			}
++			ce_wr(c, 0x40, ce[c].in_wr);
++		}
++	}
++	return 0;
++}
++
++static bool
++ce_send(uint32_t c, const void *data, uint32_t len, uint32_t mark)
++{
++	uint32_t slots = MIN(ce_plan[c].out, SLOTS), mask = ce_plan[c].out - 1u, slot = ce[c].out_wr;
++	uint32_t waiting = (slot - (pool_rd(ce_index + 4 * c) & 0xffffu)) & mask;
++
++	if (len > ce_plan[c].out_bytes || waiting >= slots - 1) {
++		return false;
++	}
++	uint32_t at = ce[c].out_data + slot % slots * ce_plan[c].out_bytes, d = ce[c].out + 16 * slot;
++	pool_put(at, data, len);
++	pool_wr(d, POOL_IOVA + at);
++	pool_wr(d + 4, 0);
++	pool_wr(d + 8, len | mark << 20);
++	pool_wr(d + 12, 0);
++	ce[c].out_wr = (slot + 1) & mask;
++	++ce[c].sent;
++	md_wr(ce_shadow + 4 * c, ce[c].out_wr);         /* with a barrier before: the descriptor is there first */
++	return true;
++}
++
++/* ---- the state of all this ---- */
++
++enum rd_phase { R_OFF, R_HELLO, R_CONNECT, R_ABILITIES, R_COMMANDS, R_DATA, R_SCAN, R_REST, R_FAILED };
++static const struct {
++	const char *name;
++	uint32_t limit;                 /* ms */
++} rd_phases[] = {
++	{ "off", 0 }, { "waiting for the radio to say hello", 5000 }, { "connecting the services", 5000 },
++	{ "waiting for what it can do", 5000 }, { "waiting for the commands to be ready", 5000 },
++	{ "waiting for the data path", 2000 }, { "listening to the channels", 40000 }, { "resting", 0 }, { "FAILED", 0 },
++};
++
++#define NO_PLACE        0xffu
++#define PLACES          9u
++#define WAITING         8u
++#define COMMAND_MAX     (BUFFER - 8u)
++
++static struct {
++	enum rd_phase phase;
++	uint64_t since;
++	uint8_t wmi, htt;               /* the place that HTC gives to each service */
++	uint8_t seq[PLACES];
++	uint32_t credits;               /* commands that the firmware still accepts */
++	uint32_t first, count;          /* those that wait for a credit */
++	uint32_t credit_size, scans, frames, odd;
++	bool long_address, reorder;
++} rd;
++
++static struct {
++	uint32_t len;
++	uint8_t data[COMMAND_MAX];
++} rd_waiting[WAITING];
++
++static void
++rd_go(enum rd_phase phase)
++{
++	rd.phase = phase;
++	rd.since = link_ms();
++}
++
++static void
++rd_show(void)
++{
++	uint32_t at[ENGINES];
++
++	pool_get(ce_index, at, sizeof(at));
++	for (uint32_t c = 0; c < ENGINES; ++c) {
++		if (ce[c].sent || ce[c].received || at[c]) {
++			RD_LOG("engine %u: sent %u, received %u, the chip is at %u and %u\n", c, ce[c].sent, ce[c].received, at[c] & 0xffffu,
++			    at[c] >> 16);
++		}
++	}
++	smmu_show();
++}
++
++static void
++rd_fail(const char *why, uint32_t a, uint32_t b)
++{
++	RD_LOG("FAILED while %s: %s (0x%x 0x%x)\n", rd_phases[rd.phase].name, why, a, b);
++	rd_show();
++	rd_go(R_FAILED);
++}
++
++static uint32_t
++get16(const uint8_t *p)
++{
++	return p[0] | (uint32_t)p[1] << 8;
++}
++
++static uint32_t
++get32(const uint8_t *p)
++{
++	return get16(p) | get16(p + 2) << 16;
++}
++
++/* ---- HTC ---- */
++
++static bool
++htc_send(uint8_t place, uint32_t engine, const void *data, uint32_t len, bool credit)
++{
++	static uint8_t b[BUFFER];
++
++	if (place >= PLACES || len > sizeof(b) - 8) {
++		return false;
++	}
++	bzero(b, 8);
++	b[0] = place;
++	b[1] = credit;                                  /* tell us when there is room for another one */
++	b[2] = (uint8_t)len;
++	b[3] = (uint8_t)(len >> 8);
++	b[5] = rd.seq[place];
++	memcpy(b + 8, data, len);
++	if (!ce_send(engine, b, 8 + len, place)) {
++		return false;
++	}
++	++rd.seq[place];
++	return true;
++}
++
++#define SERVICE_WMI     0x100u
++#define SERVICE_HTT     0x300u
++
++static void
++htc_connect(uint32_t service)
++{
++	/* the commands have credits, one; the data go without */
++	const uint8_t m[8] = { 2, 0, (uint8_t)service, (uint8_t)(service >> 8), service == SERVICE_WMI ? 0 : 8,
++		               service == SERVICE_WMI ? 1 : 0, 0, 0 };
++
++	if (!htc_send(0, 0, m, sizeof(m), false)) {
++		rd_fail("it does not take the connection", service, 0);
++	}
++}
++
++static void
++commands_go(void)
++{
++	while (rd.count && rd.credits && htc_send(rd.wmi, 3, rd_waiting[rd.first].data, rd_waiting[rd.first].len, true)) {
++		--rd.credits;
++		--rd.count;
++		rd.first = (rd.first + 1) % WAITING;
++	}
++}
++
++static void
++htc_control(const uint8_t *p, uint32_t len)
++{
++	uint32_t what = len >= 2 ? get16(p) : 0;
++
++	if (what == 1 && len >= 7 && rd.phase == R_HELLO) {
++		rd.credit_size = get16(p + 4);
++		RD_LOG("the radio says hello: %u credits of %u bytes, %u places\n", get16(p + 2), rd.credit_size, p[6]);
++		rd_go(R_CONNECT);
++		htc_connect(SERVICE_HTT);
++	} else if (what == 3 && len >= 8 && rd.phase == R_CONNECT) {
++		uint32_t service = get16(p + 2);
++		if (p[4] || p[5] == 0 || p[5] >= PLACES) {
++			rd_fail("a service is not there", service, p[4]);
++		} else if (service == SERVICE_HTT) {
++			rd.htt = p[5];
++			htc_connect(SERVICE_WMI);
++		} else if (service == SERVICE_WMI) {
++			static const uint8_t done[12] = { 5 };
++			rd.wmi = p[5];
++			rd.credits = 1;
++			rd_go(R_ABILITIES);
++			if (!htc_send(0, 0, done, sizeof(done), false)) {
++				rd_fail("it does not take the end of the connections", 0, 0);
++			}
++		}
++	}
++}
++
++/* ---- WMI: writing ---- */
++
++enum {                                  /* the tags */
++	T_NUMBERS = 0x10, T_BYTES = 0x11, T_LIST = 0x12, T_FIXED = 0x13, T_ABILITIES = 0x20, T_MEMORY_WANTED = 0x22, T_READY = 0x23,
++	T_SCAN_NEWS = 0x24, T_FRAME = 0x2c, T_INIT = 0x4a, T_CONFIG = 0x4b, T_MEMORY = 0x4c, T_SCAN = 0x4d, T_CHANNELS = 0x4f,
++	T_CHANNEL = 0x50, T_INTERFACE = 0x56, T_MORE_ABILITIES = 0x22f,
++};
++
++static struct {
++	uint32_t n;
++	uint8_t data[COMMAND_MAX];
++} say;
++
++static void
++say_number(uint32_t v)
++{
++	if (say.n <= sizeof(say.data) - 4) {
++		memcpy(say.data + say.n, &v, 4);
++		say.n += 4;
++	}
++}
++
++static void
++say_begin(uint32_t command)
++{
++	say.n = 0;
++	say_number(command);
++}
++
++static void
++say_tag(uint32_t tag, uint32_t len)
++{
++	say_number(len | tag << 16);
++}
++
++static bool
++say_send(void)
++{
++	if (rd.count == WAITING) {
++		rd_fail("too many commands wait", get32(say.data), 0);
++		return false;
++	}
++	uint32_t at = (rd.first + rd.count) % WAITING;
++	memcpy(rd_waiting[at].data, say.data, say.n);
++	rd_waiting[at].len = say.n;
++	++rd.count;
++	commands_go();
++	return true;
++}
++
++/* ---- WMI: the start ---- */
++
++#define PEERS           33u             /* what Linux asks for */
++#define INTERFACES      4u
++#define DESCRIPTORS     1056u
++#define WANTED          8u
++
++static uint32_t abilities[128 / 4], more_abilities[4];
++
++static bool
++can(uint32_t bit)
++{
++	/* four of them in each word of the first list, 32 in the second */
++	return bit < 128 ? abilities[bit / 4] >> (bit & 3u) & 1u : more_abilities[(bit - 128) / 32] >> (bit & 31u) & 1u;
++}
++
++/* The memory that the firmware wants and the numbers of things that it has to be ready for. */
++static void
++init_send(const uint8_t *wanted, uint32_t n)
++{
++	/* the order is that of wmi_tlv_resource_config; the values, those of Linux for this chip */
++	const uint32_t config[44] = {
++		INTERFACES, PEERS, rd.reorder ? INTERFACES : 0, rd.reorder ? INTERFACES : 0, 2, 2 * PEERS, 16, 7, 7, 100, 100, 100, 40,
++		1, 4, INTERFACES, INTERFACES, 8, 0, 0, 0, 0x400, 2, 0, 0, 0, 0, 2, DESCRIPTORS, 2, 1, 32, 2, 5, 22, 6, 0, 1, 1, 0, 0, 0, 0,
++		1u << 9,
++	};
++	uint32_t at[WANTED], bytes[WANTED], sum = 0;
++
++	for (uint32_t i = 0; i < n; ++i) {
++		const uint8_t *w = wanted + 20 * i + 4;
++		uint32_t size = get32(w + 4), how = get32(w + 8), units = get32(w + 12);
++		units = how & 6u ? PEERS + 1 : how & 1u ? INTERFACES + 1 : units;
++		if (size > POOL_SIZE || units > POOL_SIZE || (uint64_t)units * ((size + 3) & ~3u) > POOL_SIZE) {
++			rd_fail("it wants too much memory", size, units);
++			return;
++		}
++		bytes[i] = units * ((size + 3) & ~3u);
++		sum += bytes[i];
++		if ((at[i] = pool_new(bytes[i])) == NO_ROOM) {
++			rd_fail("no room for the memory it wants", sum, pool_next);
++			return;
++		}
++	}
++	RD_LOG("it wants %u bytes of memory in %u pieces; %u of %u used\n", sum, n, pool_next, POOL_SIZE);
++	say_begin(1);
++	say_tag(T_INIT, 28);
++	say_number(1u << 24);                           /* version of this language, and its name */
++	say_number(53);
++	say_number(0x5f414351);
++	say_number(0x4c4d);
++	say_number(0);
++	say_number(0);
++	say_number(n);
++	say_tag(T_CONFIG, sizeof(config));
++	for (unsigned i = 0; i < 44; ++i) {
++		say_number(config[i]);
++	}
++	say_tag(T_LIST, 20 * n);
++	for (uint32_t i = 0; i < n; ++i) {
++		say_tag(T_MEMORY, 16);
++		say_number(get32(wanted + 20 * i + 4));
++		say_number(POOL_IOVA + at[i]);
++		say_number(bytes[i]);
++		say_number(0);                          /* the high half of the address */
++	}
++	rd_go(R_COMMANDS);
++	(void)say_send();
++}
++
++/* Walks a list of fields; false at the end or if it is broken. */
++static bool
++tag_next(const uint8_t *p, uint32_t len, uint32_t *at, uint32_t *tag, const uint8_t **data, uint32_t *size)
++{
++	if (*at > len || len - *at < 4) {
++		return false;
++	}
++	*size = get16(p + *at);
++	*tag = get16(p + *at + 2);
++	*data = p + *at + 4;
++	if (*size > len - *at - 4) {
++		return false;
++	}
++	*at += 4 + *size;
++	return true;
++}
++
++static void
++abilities_in(const uint8_t *p, uint32_t len)
++{
++	uint8_t wanted[20 * WANTED];
++	uint32_t at = 0, tag, size, n = 0;
++	const uint8_t *d;
++	bool have = false, listed = false;
++
++	while (tag_next(p, len, &at, &tag, &d, &size)) {
++		if (tag == T_ABILITIES && size >= 40) {
++			RD_LOG("firmware 0x%08x, %u antennas\n", get32(d), get32(d + 36));
++		} else if (tag == T_NUMBERS && !have) {
++			have = true;
++			bzero(abilities, sizeof(abilities));
++			memcpy(abilities, d, MIN(size, (uint32_t)sizeof(abilities)));
++		} else if (tag == T_LIST && !listed) {
++			uint32_t in = 0, kind, bytes;
++			const uint8_t *w;
++			listed = true;
++			while (tag_next(d, size, &in, &kind, &w, &bytes)) {
++				if (kind != T_MEMORY_WANTED || bytes < 16) {
++					continue;
++				}
++				if (n == WANTED) {
++					rd_fail("it wants too many pieces of memory", n, 0);
++					return;
++				}
++				memcpy(wanted + 20 * n++ + 4, w, 16);
++			}
++		}
++	}
++	rd.reorder = can(65);
++	init_send(wanted, n);
++}
++
++/* ---- HTT ---- */
++
++#define DATA_RING       256u
++#define DATA_BANK       72u             /* bytes that the firmware keeps for each packet that we send */
++
++static struct {
++	uint32_t ring, index, bank, buffers, next;
++} path;
++
++static void
++put(uint8_t *p, uint64_t v, uint32_t bytes)
++{
++	memcpy(p, &v, bytes);
++}
++
++static void
++data_post(uint32_t buffer)
++{
++	pool_wr(buffer + 4, 0);                         /* not filled yet */
++	pool_wr(path.ring + 8 * path.next, POOL_IOVA + buffer);
++	pool_wr(path.ring + 8 * path.next + 4, 0);
++	path.next = (path.next + 1) & (DATA_RING - 1);
++}
++
++static bool
++data_open(void)
++{
++	static const uint8_t hello[4] = { 0, 0, 0, 0 };
++
++	path.next = 0;
++	if ((path.ring = pool_new(8 * DATA_RING)) == NO_ROOM || (path.index = pool_new(4)) == NO_ROOM ||
++	    (path.bank = pool_new(DESCRIPTORS * DATA_BANK)) == NO_ROOM || (path.buffers = pool_new(DATA_RING * BUFFER)) == NO_ROOM) {
++		rd_fail("no room for the data path", pool_next, 0);
++		return false;
++	}
++	for (uint32_t i = 0; i < DATA_RING - 1; ++i) {
++		data_post(path.buffers + i * BUFFER);
++	}
++	md_wr(pool_va + path.index, path.next);
++	return htc_send(rd.htt, 4, hello, sizeof(hello), false);
++}
++
++static bool
++data_configure(void)
++{
++	/* where the chip leaves each part of what it knows of a packet, in words: the layout that Linux gives to this chip */
++	static const uint16_t parts[10] = { 74, 90, 27, 37, 4, 26, 7, 12, 1, 2 };
++	static const uint8_t limits[4] = { 5, 64, 3, 0 };
++	uint8_t bank[64] = { 6, 0, 1, DATA_BANK }, ring[48] = { 2, 1 };
++
++	put(bank + 4, POOL_IOVA + path.bank, 8);
++	put(bank + 38, DESCRIPTORS - 1, 2);
++	bank[60] = 1;
++	put(ring + 4, POOL_IOVA + path.index, 8);
++	put(ring + 12, POOL_IOVA + path.ring, 8);
++	put(ring + 20, DATA_RING, 2);
++	put(ring + 22, BUFFER, 2);
++	put(ring + 24, 0xffff, 2);                      /* all the kinds of frames */
++	put(ring + 26, path.next, 2);
++	memcpy(ring + 28, parts, sizeof(parts));
++	return htc_send(rd.htt, 4, bank, sizeof(bank), false) && htc_send(rd.htt, 4, ring, sizeof(ring), false) &&
++	       htc_send(rd.htt, 4, limits, sizeof(limits), false);
++}
++
++static void
++data_in(const uint8_t *p, uint32_t len)
++{
++	if (len >= 3 && p[0] == 0 && rd.phase == R_DATA) {
++		RD_LOG("data path, version %u.%u\n", p[2], p[1]);
++		rd.since = 0;                           /* go on in the next turn, without waiting for the limit */
++	} else if (len >= 8 && p[0] == 0x12) {
++		/* packets for a network that we have not joined: the buffers go back to the ring */
++		uint32_t n = MIN(get16(p + 6), (len - 8) / 12);
++		for (uint32_t i = 0; i < n; ++i) {
++			uint32_t at = get32(p + 8 + 12 * i) - POOL_IOVA - path.buffers;
++			if (get32(p + 12 + 12 * i) == 0 && at < DATA_RING * BUFFER && at % BUFFER == 0) {
++				data_post(path.buffers + at);
++			}
++		}
++		md_wr(pool_va + path.index, path.next);
++	}
++}
++
++/* ---- the scan ---- */
++
++static const uint16_t channels[] = {
++	2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472, 5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
++	5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5745, 5765, 5785, 5805, 5825,
++};
++#define CHANNELS        ((uint32_t)(sizeof(channels) / sizeof(channels[0])))
++#define NETS            64u
++#define SCANS           3u
++#define REST_MS         10000u
++
++static struct {
++	uint8_t address[6], name[32], name_len;
++	uint8_t channel;
++	int32_t signal;
++	uint32_t heard;
++	const char *lock;
++} nets[NETS];
++static uint32_t nets_n;
++
++static void
++nets_show(void)
++{
++	for (uint32_t i = 0; i < nets_n; ++i) {
++		char name[3] = "";
++		for (uint32_t k = 0; k < 2 && k < nets[i].name_len; ++k) {
++			name[k] = nets[i].name[k] >= 0x20 && nets[i].name[k] < 0x7f ? (char)nets[i].name[k] : '?';
++		}
++		bool hidden = nets[i].name_len == 0 || nets[i].name[0] == 0;
++		RD_LOG("network %u: %s%s (%u letters), channel %u, %d dBm, %s, heard %u times\n", i + 1, hidden ? "hidden" : name,
++		    hidden ? "" : "***", nets[i].name_len, nets[i].channel, nets[i].signal, nets[i].lock, nets[i].heard);
++	}
++}
++
++static void
++scan_send(void)
++{
++	/* what to tell us: started, completed, on a channel, off it, dropped from the queue, failed to start */
++	static const uint32_t news = 0x001 | 0x002 | 0x004 | 0x008 | 0x010 | 0x040 | 0x100;
++	/* passive, with the statistics of the channels, and without the requests of others (this firmware reads that bit backwards) */
++	static const uint32_t how = 0x01 | 0x10 | 0x20;
++
++	say_begin(0x3001);
++	say_tag(T_SCAN, 100);
++	say_number(0xa000 | (rd.scans + 1));
++	say_number(0xa001);
++	say_number(0);                                  /* interface */
++	say_number(1);                                  /* low priority */
++	say_number(news);
++	say_number(50);                                 /* ms on each channel: active, passive; rest: least, most */
++	say_number(150);
++	say_number(50);
++	say_number(500);
++	say_number(0);
++	say_number(0);
++	say_number(0);
++	say_number(20000);                              /* ms for all of it */
++	say_number(5);
++	say_number(how);
++	say_number(0);
++	say_number(CHANNELS);
++	say_number(1);                                  /* addresses, names, other fields, requests */
++	say_number(0);
++	say_number(0);
++	say_number(3);
++	for (unsigned i = 0; i < 4; ++i) {
++		say_number(0);                          /* an address of ours and its mask */
++	}
++	say_tag(T_NUMBERS, 4 * CHANNELS);
++	for (uint32_t i = 0; i < CHANNELS; ++i) {
++		say_number(channels[i]);
++	}
++	say_tag(T_FIXED, 0);
++	say_tag(T_FIXED, 8);
++	say_number(UINT32_MAX);                         /* every access point */
++	say_number(0xffff);
++	say_tag(T_BYTES, 0);
++	rd_go(R_SCAN);
++	(void)say_send();
++}
++
++/* The list of channels, all of them only to listen, and an interface that is a client. */
++static void
++scan_prepare(void)
++{
++	say_begin(0x3003);
++	say_tag(T_CHANNELS, 4);
++	say_number(CHANNELS);
++	say_tag(T_LIST, 28 * CHANNELS);
++	for (uint32_t i = 0; i < CHANNELS; ++i) {
++		bool low = channels[i] < 4000;
++		say_tag(T_CHANNEL, 24);
++		say_number(channels[i]);
++		say_number(channels[i]);
++		say_number(0);
++		say_number((low ? 1u : 0) | 1u << 7 | 1u << 11 | (low ? 0 : 1u << 12)); /* b/g or a; passive; n; ac */
++		say_number(40u << 8 | 40u << 16);       /* limits of power, in halves of dBm */
++		say_number(40u << 8);
++	}
++	if (!say_send()) {
++		return;
++	}
++	say_begin(0x5001);
++	say_tag(T_INTERFACE, 20);
++	say_number(0);
++	say_number(2);
++	say_number(0);
++	say_number(0x57494f02);                         /* a made-up address, of the kind that belongs to nobody: 02:4f:49:57:00:01 */
++	say_number(0x0100);
++	if (say_send()) {
++		scan_send();
++	}
++}
++
++static void
++scan_news(const uint8_t *p, uint32_t len)
++{
++	uint32_t at = 0, tag, size;
++	const uint8_t *d;
++
++	if (rd.phase != R_SCAN || !tag_next(p, len, &at, &tag, &d, &size) || tag != T_SCAN_NEWS || size < 24) {
++		return;
++	}
++	uint32_t what = get32(d);
++	if (what == 0x001) {
++		RD_LOG("listening to %u channels\n", CHANNELS);
++	} else if (what == 0x040 || what == 0x010) {
++		rd_fail("the scan does not start", what, get32(d + 4));
++	} else if (what == 0x002) {
++		++rd.scans;
++		RD_LOG("SCAN %u DONE: %u networks, %u beacons\n", rd.scans, nets_n, rd.frames);
++		nets_show();
++		rd_go(R_REST);
++	}
++}
++
++/* How a network is protected, from its beacon. */
++static const char *
++lock_of(const uint8_t *p, uint32_t len, bool private_bit)
++{
++	const char *lock = private_bit ? "WEP" : "open";
++
++	for (uint32_t at = 0; len - at >= 2 && p[at + 1] <= len - at - 2; at += 2u + p[at + 1]) {
++		const uint8_t *v = p + at + 2;
++		uint32_t n = p[at + 1];
++		if (p[at] == 221 && n >= 4 && get32(v) == 0x01f25000) {
++			lock = "WPA";
++		} else if (p[at] == 48 && n >= 8) {
++			uint32_t k = 8 + 4 * get16(v + 6);              /* after the version, the group cipher and the others */
++			bool sae = false, psk = false;
++			for (uint32_t c = k + 2 <= n ? get16(v + k) : 0, i = k + 2; c && i + 4 <= n; --c, i += 4) {
++				sae |= v[i + 3] == 8;
++				psk |= v[i + 3] == 2 || v[i + 3] == 6;
++			}
++			return sae && psk ? "WPA2/WPA3" : sae ? "WPA3" : psk ? "WPA2" : "WPA2 with user";
++		}
++	}
++	return lock;
++}
++
++static void
++frame_in(const uint8_t *p, uint32_t len)
++{
++	uint32_t at = 0, tag, size, head[6] = { 0 }, n = 0;
++	const uint8_t *d, *f = NULL;
++	bool have = false;
++
++	while (tag_next(p, len, &at, &tag, &d, &size)) {
++		if (tag == T_FRAME && size >= sizeof(head) && !have) {
++			memcpy(head, d, sizeof(head));
++			have = true;
++		} else if (tag == T_BYTES && !f) {
++			f = d;
++			n = size;
++		}
++	}
++	n = MIN(n, head[4]);
++	/* only beacons and answers to requests: 24 bytes of header and 12 fixed ones before the fields */
++	if (!have || !f || n < 36 || (f[0] != 0x80 && f[0] != 0x50)) {
++		return;
++	}
++	++rd.frames;
++	uint32_t i = 0;
++	while (i < nets_n && memcmp(nets[i].address, f + 16, 6) != 0) {
++		++i;
++	}
++	if (i == NETS) {
++		return;
++	}
++	if (i == nets_n) {
++		bzero(&nets[nets_n], sizeof(nets[0]));
++		memcpy(nets[nets_n++].address, f + 16, 6);
++	}
++	nets[i].channel = (uint8_t)head[0];
++	nets[i].signal = (int32_t)(head[1] & 0xffu) - 95;       /* above the noise, that Linux takes as -95 dBm */
++	++nets[i].heard;
++	for (uint32_t k = 36; n - k >= 2 && f[k + 1] <= n - k - 2; k += 2u + f[k + 1]) {
++		if (f[k] == 0 && f[k + 1] <= 32) {
++			nets[i].name_len = f[k + 1];
++			memcpy(nets[i].name, f + k + 2, f[k + 1]);
++		} else if (f[k] == 3 && f[k + 1] == 1) {
++			nets[i].channel = f[k + 2];
++		}
++	}
++	nets[i].lock = lock_of(f + 36, n - 36, f[34] & 0x10);
++}
++
++/* ---- what arrives ---- */
++
++static void
++command_news(const uint8_t *p, uint32_t len)
++{
++	if (len < 4) {
++		return;
++	}
++	uint32_t what = get32(p) & 0xffffffu, at = 0, tag, size;
++	const uint8_t *d;
++
++	p += 4;
++	len -= 4;
++	switch (what) {
++	case 1:
++		if (rd.phase == R_ABILITIES) {
++			abilities_in(p, len);
++		}
++		break;
++	case 2:
++		if (rd.phase == R_COMMANDS) {
++			RD_LOG("the firmware of the radio takes commands\n");
++			rd_go(R_DATA);
++			if (!data_open() && rd.phase == R_DATA) {
++				rd_fail("it does not take the data path", 0, 0);
++			}
++		}
++		break;
++	case 3:
++		if (tag_next(p, len, &at, &tag, &d, &size) && tag == T_MORE_ABILITIES && size >= 4 + sizeof(more_abilities)) {
++			memcpy(more_abilities, d + 4, sizeof(more_abilities));
++		}
++		break;
++	case 0x3001:
++		scan_news(p, len);
++		break;
++	case 0x7001:
++		frame_in(p, len);
++		break;
++	default:
++		if (rd.odd++ < 20) {
++			RD_LOG("other news: 0x%x, %u bytes\n", what, len);
++		}
++		break;
++	}
++}
++
++static void
++arrived(const uint8_t *p, uint32_t len)
++{
++	if (len < 8 || get16(p + 2) > len - 8) {
++		return;
++	}
++	uint32_t place = p[0], n = get16(p + 2), tail = p[1] & 2u ? p[4] : 0;
++	const uint8_t *body = p + 8;
++	if (tail > n) {
++		return;
++	}
++	n -= tail;
++	/* at the end there can be notes, with a kind and a length; 1: pairs of place and new credits */
++	for (uint32_t at = 0; tail - at >= 2 && body[n + at + 1] <= tail - at - 2; at += 2u + body[n + at + 1]) {
++		for (uint32_t i = 0; body[n + at] == 1 && i + 1 < body[n + at + 1]; i += 2) {
++			if (body[n + at + 2 + i] == rd.wmi) {
++				rd.credits = MIN(rd.credits + body[n + at + 3 + i], 255u);
++			}
++		}
++	}
++	if (rd.wmi != NO_PLACE) {
++		commands_go();
++	}
++	if (place == 0) {
++		htc_control(body, n);
++	} else if (place == rd.wmi) {
++		command_news(body, n);
++	} else if (place == rd.htt) {
++		data_in(body, n);
++	}
++}
++
++static bool
++ce_poll(void)
++{
++	static uint8_t b[BUFFER];
++	bool busy = false;
++
++	for (uint32_t c = 0; c < ENGINES; ++c) {
++		if (!ce_receives(c)) {
++			continue;
++		}
++		uint32_t mask = ce_plan[c].in - 1u, moved = 0;
++		while (moved < POSTED && rd.phase != R_FAILED && (md_rd(pool_va + ce_index + 4 * c) >> 16 & mask) != ce[c].in_rd) {
++			uint32_t slot = ce[c].in_rd, n = md_rd(pool_va + ce[c].in + 16 * slot + 8) & 0xffffu;
++			if (n == 0) {
++				break;                          /* the index came before the length: next time */
++			}
++			n = MIN(n, BUFFER);
++			pool_get(ce[c].in_data + slot % POSTED * BUFFER, b, n);
++			ce[c].in_rd = (slot + 1) & mask;
++			++ce[c].received;
++			++moved;
++			ce_post(c);
++			arrived(b, n);
++		}
++		if (moved) {
++			ce_wr(c, 0x40, ce[c].in_wr);
++			busy = true;
++		}
++	}
++	return busy;
++}
++
++/* ---- for the others ---- */
++
++/* Before the modem starts: from the first moment the radio only sees its own memory. */
++int
++radio_prepare(void)
++{
++	for (uint32_t pa = TABLES_PA; pa < POOL_PA + POOL_SIZE; pa += PAGE_SIZE) {
++		if (pmap_valid_page((ppnum_t)atop(pa))) {
++			RD_LOG("iOS uses the memory for the radio at 0x%x\n", pa);
++			return EBUSY;
++		}
++	}
++	if ((!tables_va && !(tables_va = ml_io_map_unmappable(TABLES_PA, 0x4000, RD_WCOMB))) ||
++	    (!pool_va && !(pool_va = ml_io_map_unmappable(POOL_PA, POOL_SIZE, RD_WCOMB)))) {
++		return ENOMEM;
++	}
++	return smmu_open();
++}
++
++/* When the firmware is working: before that its registers do not answer. */
++int
++radio_start(void)
++{
++	if (!smmu_bank) {
++		return ENXIO;
++	}
++	bzero(&rd, sizeof(rd));
++	rd.wmi = rd.htt = NO_PLACE;
++	pool_next = nets_n = 0;
++	bzero(more_abilities, sizeof(more_abilities));
++	int error = ce_open();
++	if (error) {
++		return error;
++	}
++	RD_LOG("the rings are ready\n");
++	rd_go(R_HELLO);
++	return 0;
++}
++
++/* From here on nobody touches the registers of the chip. */
++void
++radio_stop(void)
++{
++	if (rd.phase != R_OFF) {
++		RD_LOG("stopped while %s\n", rd_phases[rd.phase].name);
++		rd.phase = R_OFF;
++	}
++}
++
++bool
++radio_poll(void)
++{
++	if (rd.phase == R_OFF || rd.phase == R_FAILED) {
++		return false;
++	}
++	bool busy = ce_poll();
++	uint64_t ms = link_ms() - rd.since;
++	if (rd.phase == R_DATA && (rd.since == 0 || ms > rd_phases[R_DATA].limit)) {
++		if (rd.since) {
++			RD_LOG("it does not tell the version of the data path: goes on\n");
++		}
++		if (data_configure()) {
++			scan_prepare();
++		} else {
++			rd_fail("it does not take the data path", 1, 0);
++		}
++		return true;
++	}
++	if (rd.phase == R_REST && rd.scans < SCANS && ms > REST_MS) {
++		scan_send();
++		return true;
++	}
++	if (rd.phase != R_REST && rd.phase != R_FAILED && ms > rd_phases[rd.phase].limit) {
++		rd_fail("no answer", 0, 0);
++	}
++	return busy;
++}
++
++void
++radio_show(void)
++{
++	if (rd.phase != R_OFF) {
++		RD_LOG("%s; %u scans, %u networks, %u beacons\n", rd_phases[rd.phase].name, rd.scans, nets_n, rd.frames);
++		rd_show();
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_CEPHEUS */
+diff --git a/bsd/dev/cepheus_wlan.c b/bsd/dev/cepheus_wlan.c
+index 497e192..29e579e 100644
+--- a/bsd/dev/cepheus_wlan.c
++++ b/bsd/dev/cepheus_wlan.c
+@@ -728,6 +728,6 @@ cepheus_wlan_console(const char *line)
+ 			return;
+ 		}
+ 	}
+-	printf("CEPHEUS WLAN: read only: parts | fw | power | smem | smmu | check | tz | state; they act: radio on | modem on | net on | wifi on | modem off\n");
++	printf("CEPHEUS WLAN: read only: parts | fw | power | smem | smmu | check | tz | state; they act: radio on | modem on | net on | wifi on | scan on | modem off\n");
+ }
+ #endif /* ARM64_BOARD_CONFIG_CEPHEUS */
+diff --git a/bsd/dev/cepheus_wlfw.c b/bsd/dev/cepheus_wlfw.c
+index 1553d62..6812ff3 100644
+--- a/bsd/dev/cepheus_wlfw.c
++++ b/bsd/dev/cepheus_wlfw.c
+@@ -1,10 +1,11 @@
+ /*
+- * Wi-Fi of the Mi 9, first half of step W4: the conversation with the Wi-Fi firmware until the radio is calibrated.
++ * Wi-Fi of the Mi 9, first half of step W4: the conversation with the Wi-Fi firmware until the radio is calibrated and, if a scan
++ * was asked for, until it works.
+  *
+  * The firmware runs inside the modem and offers the service 0x45. This processor asks and it answers, one question at a time:
+  * who we are, which memory it wants for itself, which board this is, and the file with the data of that board. Then it calibrates
+- * the radio and says that it is ready. Nothing is sent over the air here: for that it must be told to work, which is the next
+- * step.
++ * the radio and says that it is ready. Then it can be told how the copy engines are shared out and to work, and the rest goes
++ * through them (cepheus_radio.c).
+  *
+  * The board file is only read, from the modem partition of the phone. The memory that is given away (1 MiB, reserved for this in
+  * the device tree) does not come back until the restart.
+@@ -36,21 +37,23 @@ extern boolean_t pmap_valid_page(ppnum_t pn);
+ #define WF_READY_MS     60000u
+ 
+ enum {                                  /* the messages */
+-	M_REGISTER = 0x20, M_READY = 0x21, M_CAPABILITIES = 0x24, M_BOARD = 0x25, M_CALIBRATION = 0x26, M_MEMORY_READY = 0x2b,
+-	M_PINS = 0x2c, M_MEMORY = 0x2d, M_MEMORY_GIVEN = 0x2e, M_ABOUT_US = 0x34,
++	M_REGISTER = 0x20, M_READY = 0x21, M_WORK = 0x22, M_ENGINES = 0x23, M_CAPABILITIES = 0x24, M_BOARD = 0x25,
++	M_CALIBRATION = 0x26, M_MEMORY_READY = 0x2b, M_PINS = 0x2c, M_MEMORY = 0x2d, M_MEMORY_GIVEN = 0x2e, M_ABOUT_US = 0x34,
+ };
+ 
+ enum wf_step {
+ 	S_OFF, S_REGISTER, S_ABOUT_US, S_MEMORY, S_GIVE, S_MEMORY_GIVEN, S_CAPABILITIES, S_MEMORY_WAIT, S_BOARD, S_CALIBRATION,
+-	S_READY_WAIT, S_READY, S_FAILED,
++	S_READY_WAIT, S_ENGINES, S_WORK, S_SETTLE, S_READY, S_FAILED,
+ };
+ static const char *const wf_names[] = {
+ 	"not started", "asking for its news", "telling about us", "asking for its memory", "giving the memory",
+ 	"telling that it has the memory", "asking what it is", "waiting for it to take the memory", "sending the board file",
+-	"asking for the calibration", "waiting for the calibration", "READY", "FAILED",
++	"asking for the calibration", "waiting for the calibration", "sharing out the copy engines",
++	"telling it to work", "giving it a moment", "READY", "FAILED",
+ };
+ 
+ static struct {
++	bool scan;
+ 	bool wanted, asked;             /* asked: a question is waiting for its answer */
+ 	enum wf_step step;
+ 	uint64_t since;
+@@ -338,6 +341,13 @@ answer(const uint8_t *p, uint32_t len)
+ 		}
+ 		wf_go(S_READY_WAIT);
+ 		return;
++	case S_ENGINES:
++	case S_WORK:
++		if (bad) {
++			break;
++		}
++		wf_go(wf.step + 1);
++		return;
+ 	default:
+ 		return;
+ 	}
+@@ -412,15 +422,62 @@ board_piece(void)
+ 	ask_send();
+ }
+ 
++/*
++ * How the firmware sees the copy engines, the same that Linux tells to this chip: for each one its number, direction (1: towards
++ * us, 2: from us, 3: both, 4: only ours), entries, longest one and flags (8: no interrupts); then which one serves each service;
++ * and which registers of theirs have a copy to write to. The other half is in cepheus_radio.c.
++ */
++static void
++engines_ask(void)
++{
++	static const uint16_t engine[12][4] = {
++		{ 2, 32, 2048, 0 }, { 1, 32, 2048, 0 }, { 1, 64, 2048, 0 }, { 2, 32, 2048, 0 }, { 2, 256, 256, 8 }, { 2, 1024, 64, 8 },
++		{ 3, 32, 16384, 0 }, { 4, 0, 0, 8 }, { 1, 32, 2048, 0 }, { 1, 32, 2048, 0 }, { 1, 32, 2048, 0 }, { 1, 32, 2048, 0 },
++	};
++	static const uint16_t service[21][3] = {
++		{ 0x104, 2, 3 }, { 0x104, 1, 2 }, { 0x102, 2, 3 }, { 0x102, 1, 2 }, { 0x101, 2, 3 }, { 0x101, 1, 2 }, { 0x103, 2, 3 },
++		{ 0x103, 1, 2 }, { 0x100, 2, 3 }, { 0x100, 1, 2 }, { 0x001, 2, 0 }, { 0x001, 1, 2 }, { 0xfe00, 2, 0 }, { 0xfe00, 1, 2 },
++		{ 0x300, 2, 4 }, { 0x300, 1, 1 }, { 0xfe00, 2, 5 }, { 0x301, 1, 9 }, { 0x302, 1, 10 }, { 0x600, 1, 11 }, { 0, 0, 0 },
++	};
++	static const uint8_t source[5] = { 0, 3, 4, 5, 7 }, arrival[7] = { 1, 2, 7, 8, 9, 10, 11 };
++	const uint8_t engines[4] = { 0x11, 1 + 12 * 20, 0, 12 }, services[4] = { 0x12, 1 + 21 * 12, 0, 21 };
++	const uint8_t copies[4] = { 0x13, 1 + 12 * 4, 0, 12 };
++
++	ask_begin(M_ENGINES);
++	ask_bytes(engines, sizeof(engines));
++	for (uint32_t i = 0; i < 12; ++i) {
++		const uint32_t w[5] = { i, engine[i][0], engine[i][1], engine[i][2], engine[i][3] };
++		ask_bytes(w, sizeof(w));
++	}
++	ask_bytes(services, sizeof(services));
++	for (uint32_t i = 0; i < 21; ++i) {
++		const uint32_t w[3] = { service[i][0], service[i][1], service[i][2] };
++		ask_bytes(w, sizeof(w));
++	}
++	ask_bytes(copies, sizeof(copies));
++	for (uint32_t i = 0; i < 12; ++i) {
++		const uint16_t w[2] = { i < 5 ? source[i] : arrival[i - 5], i < 5 ? 0x3c : 0x40 };
++		ask_bytes(w, sizeof(w));
++	}
++	ask_send();
++}
++
+ int
+-wlfw_prepare(void)
++wlfw_prepare(bool scan)
+ {
++	int error = scan ? radio_prepare() : 0;
++
++	if (error) {
++		return error;
++	}
++
+ 	for (uint32_t o = 0; o < WF_SIZE; o += PAGE_SIZE) {
+ 		if (pmap_valid_page((ppnum_t)atop(WF_PA + o))) {
+ 			WF_LOG("iOS uses the memory of the Wi-Fi firmware at 0x%x\n", WF_PA + o);
+ 			return EBUSY;
+ 		}
+ 	}
++	wf.scan = scan;
+ 	wf.wanted = true;
+ 	return 0;
+ }
+@@ -430,10 +487,18 @@ wlfw_gone(void)
+ {
+ 	if (wf.wanted && wf.step != S_OFF) {
+ 		WF_LOG("the firmware went away while %s\n", wf_names[wf.step]);
++		radio_stop();
+ 		wf_go(S_OFF);
+ 	}
+ }
+ 
++void
++wlfw_end(void)
++{
++	wf.wanted = false;
++	radio_stop();
++}
++
+ bool
+ wlfw_poll(void)
+ {
+@@ -516,9 +581,30 @@ wlfw_poll(void)
+ 		if (!wf.ready) {
+ 			return false;
+ 		}
+-		wf_go(S_READY);
+ 		WF_LOG("THE RADIO IS CALIBRATED AND READY\n");
++		wf_go(wf.scan ? S_ENGINES : S_READY);
++		break;
++	case S_ENGINES:
++		engines_ask();
+ 		break;
++	case S_WORK:
++		ask_begin(M_WORK);
++		ask_number(0x01, 0, 4);                         /* normal work, not one of the tests */
++		ask_number(0x10, 0, 1);
++		ask_send();
++		break;
++	case S_SETTLE: {
++		if (ms < 100) {                                 /* its registers answer a little later */
++			return false;
++		}
++		int error = radio_start();
++		if (error) {
++			wf_fail("the rings of the radio", (uint32_t)error, 0);
++		} else {
++			wf_go(S_READY);
++		}
++		break;
++	}
+ 	default:
+ 		return false;
+ 	}
+@@ -528,7 +614,7 @@ wlfw_poll(void)
+ void
+ wlfw_show(void)
+ {
+-	if (wf.wanted) {
++	if (wf.starts) {
+ 		WF_LOG("%s; %u starts of the firmware\n", wf_names[wf.step], wf.starts);
+ 	}
+ }

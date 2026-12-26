@@ -1,0 +1,913 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 1628d63..92ba5e8 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -120,6 +120,7 @@ bsd/dev/cepheus_wlan.c			standard
+ bsd/dev/cepheus_modem.c			standard
+ bsd/dev/cepheus_link.c			standard
+ bsd/dev/cepheus_rfs.c			standard
++bsd/dev/cepheus_wlfw.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/cepheus_link.c b/bsd/dev/cepheus_link.c
+index 299363e..4900957 100644
+--- a/bsd/dev/cepheus_link.c
++++ b/bsd/dev/cepheus_link.c
+@@ -83,7 +83,10 @@ static struct {
+ 	uint32_t data[LINK_PACKET / 4];
+ } lk_queue[QUEUE];
+ 
+-static uint32_t lk_out[(16 + LINK_PACKET + 8) / 4];
++static uint32_t lk_long[LINK_LONG / 4];         /* the data of the packet of the queue that is longer than LINK_PACKET */
++static bool lk_long_used;
++
++static uint32_t lk_out[(16 + LINK_LONG + 8) / 4];
+ 
+ static void
+ lk_break(const char *why, uint32_t a, uint32_t b)
+@@ -405,10 +408,13 @@ queue_step(void)
+ 	lk_out[1] = lk.yours[best].id;
+ 	lk_out[2] = len;
+ 	lk_out[3] = 0;
+-	memcpy(lk_out + 4, lk_queue[lk.first].data, len);
++	memcpy(lk_out + 4, len > LINK_PACKET ? lk_long : lk_queue[lk.first].data, len);
+ 	if (!ring_put(lk_out, 16 + len)) {
+ 		return false;
+ 	}
++	if (len > LINK_PACKET) {
++		lk_long_used = false;
++	}
+ 	lk.wanted = false;
+ 	lk.yours[best].busy = true;
+ 	lk.first = (lk.first + 1) % QUEUE;
+@@ -448,10 +454,11 @@ packet_show(const char *way, uint32_t type, uint32_t ours, uint32_t theirs, cons
+ 	char text[160];
+ 	int n = 0;
+ 
+-	if (shown >= SHOWN || (type == Q_DATA && ours >= LINK_BULK && ours != Q_CONTROL)) {
++	bool always = ours == LINK_WLFW_PORT;
++	if ((shown >= SHOWN && !always) || (type == Q_DATA && ours >= LINK_BULK && ours != Q_CONTROL)) {
+ 		return;
+ 	}
+-	if (++shown == SHOWN) {
++	if (!always && ++shown == SHOWN) {
+ 		LK_LOG("the packets that follow are not shown\n");
+ 		return;
+ 	}
+@@ -477,13 +484,15 @@ static bool
+ packet_out(uint32_t type, uint32_t from, uint32_t node, uint32_t port, const void *data, uint32_t len)
+ {
+ 	uint32_t padded = (len + 3) & ~3u;
++	bool is_long = len > LINK_PACKET - LINK_HEADER;
+ 
+-	if (len > LINK_PACKET - LINK_HEADER || lk.count == QUEUE) {
++	if (len > LINK_LONG - LINK_HEADER || lk.count == QUEUE || (is_long && lk_long_used)) {
+ 		++lk.dropped;
+ 		return false;
+ 	}
+ 	unsigned at = (lk.first + lk.count) % QUEUE;
+-	uint32_t *w = lk_queue[at].data;
++	uint32_t *w = is_long ? lk_long : lk_queue[at].data;
++	lk_long_used |= is_long;
+ 	w[0] = 1;                                       /* version */
+ 	w[1] = type;
+ 	w[2] = LINK_NODE;
+@@ -558,6 +567,9 @@ control_in(uint32_t from_node, const uint8_t *data, uint32_t len)
+ 	case Q_GONE:
+ 		for (unsigned i = 0; i < services_n; ++i) {
+ 			if (services[i].service == w[1] && services[i].node == w[3] && services[i].port == w[4]) {
++				if (w[1] == LINK_WLFW) {
++					wlfw_gone();
++				}
+ 				LK_LOG("the modem no longer offers 0x%x\n", w[1]);
+ 				services[i] = services[--services_n];
+ 				break;
+@@ -570,6 +582,7 @@ control_in(uint32_t from_node, const uint8_t *data, uint32_t len)
+ 	case Q_BYE:
+ 		LK_LOG("the modem says goodbye\n");
+ 		rfs_gone(from_node, 0, true);
++		wlfw_gone();
+ 		services_n = 0;
+ 		hello_done = false;
+ 		break;
+@@ -605,6 +618,7 @@ packet(const uint8_t *p, uint32_t len)
+ 	} else if (w[6] == LINK_NODE) {
+ 		const struct link_from from = { w[2], w[3], w[7] };
+ 		rfs_packet(&from, data, w[5]);
++		wlfw_packet(&from, data, w[5]);
+ 	}
+ }
+ 
+@@ -638,10 +652,12 @@ link_broken(void)
+ }
+ 
+ bool
+-link_has(uint32_t service)
++link_find(uint32_t service, uint32_t *node, uint32_t *port)
+ {
+ 	for (unsigned i = 0; i < services_n; ++i) {
+ 		if (services[i].service == service) {
++			*node = services[i].node;
++			*port = services[i].port;
+ 			return true;
+ 		}
+ 	}
+@@ -676,6 +692,7 @@ link_poll(void)
+ 	}
+ 	channel_step();
+ 	busy |= rfs_poll();
++	busy |= wlfw_poll();
+ 	for (unsigned i = 0; i < QUEUE && !lk.broken && queue_step(); ++i) {
+ 		busy = true;
+ 	}
+@@ -689,5 +706,6 @@ link_show(void)
+ 	    lk.broken ? "BROKEN" : lk.open_ok ? "open" : lk.ready ? "opening" : "not started", lk.sent, lk.received, lk.dropped,
+ 	    lk.count, services_n);
+ 	rfs_show();
++	wlfw_show();
+ }
+ #endif /* ARM64_BOARD_CONFIG_CEPHEUS */
+diff --git a/bsd/dev/cepheus_link.h b/bsd/dev/cepheus_link.h
+index c7b27a7..ecf20ae 100644
+--- a/bsd/dev/cepheus_link.h
++++ b/bsd/dev/cepheus_link.h
+@@ -1,4 +1,5 @@
+-/* Messages with the modem: cepheus_link.c carries them, cepheus_rfs.c answers what the modem asks. */
++/* Messages with the modem: cepheus_link.c carries them, cepheus_rfs.c answers what the modem asks,
++ * cepheus_wlfw.c asks the Wi-Fi firmware. */
+ #ifndef CEPHEUS_LINK_H
+ #define CEPHEUS_LINK_H
+ #include <stdint.h>
+@@ -7,7 +8,9 @@
+ #define LINK_NODE       1u              /* this processor; the modem is 0 */
+ #define LINK_PACKET     1152u           /* longest packet we send, header included */
+ #define LINK_HEADER     32u
++#define LINK_LONG       6272u           /* the same, for the one long packet that can wait at a time */
+ #define LINK_WLFW       0x45u           /* the service of the Wi-Fi firmware */
++#define LINK_WLFW_PORT  0x4030u         /* our port to talk with it; these packets are always shown */
+ #define LINK_BULK       0x4100u         /* our ports from here on carry files: they are not shown packet by packet */
+ 
+ struct link_from {
+@@ -19,7 +22,7 @@ struct link_from {
+ int link_prepare(void);                 /* before the modem starts */
+ bool link_poll(void);                   /* true: there was something to do */
+ bool link_broken(void);
+-bool link_has(uint32_t service);        /* the modem offers it */
++bool link_find(uint32_t service, uint32_t *node, uint32_t *port);       /* false: the modem does not offer it */
+ unsigned link_room(void);               /* packets that still fit in the queue */
+ bool link_send(uint32_t from_port, uint32_t node, uint32_t port, const void *data, uint32_t len);
+ uint64_t link_ms(void);
+@@ -37,4 +40,11 @@ bool rfs_poll(void);
+ void rfs_packet(const struct link_from *from, const uint8_t *data, uint32_t len);
+ void rfs_gone(uint32_t node, uint32_t port, bool all_ports);
+ void rfs_show(void);
++
++/* cepheus_wlfw.c: does nothing until it is prepared */
++int wlfw_prepare(void);
++bool wlfw_poll(void);
++void wlfw_packet(const struct link_from *from, const uint8_t *data, uint32_t len);
++void wlfw_gone(void);
++void wlfw_show(void);
+ #endif /* CEPHEUS_LINK_H */
+diff --git a/bsd/dev/cepheus_modem.c b/bsd/dev/cepheus_modem.c
+index 8171701..377f1a5 100644
+--- a/bsd/dev/cepheus_modem.c
++++ b/bsd/dev/cepheus_modem.c
+@@ -9,6 +9,7 @@
+  *   w net on      the same, but answer what it asks (step W3) and leave it running
+  *   w net on 1    the same, but the numbers that we give to its partitions start at 1 and not at 0
+  *   w net on r    the same as "net on", with the power and the clock of the Wi-Fi chip from before the start
++ *   w wifi on     "net on r" and, when the Wi-Fi firmware answers, everything it needs to calibrate the radio (step W4)
+  *   w modem off   stop it
+  *
+  * With "modem on" it is stopped on purpose: it asks this processor for its saved data (step W3), and without an answer it gives up after
+@@ -519,8 +520,9 @@ md_smc(uint64_t r[7])
+ #endif
+ 
+ /*
+- * A call. x2 to x4 are its first three arguments and x5 the fourth, or the address of the rest if there are more; "kinds" says how many there are and which are buffers. The answer is x0 (0: the call was
+- * made) and x1 to x3 (the result). An interrupted call (1) goes on with the session it gives; a busy one (-12) is made again.
++ * A call. x2 to x4 are its first three arguments and x5 the fourth, or the address of the rest if there are more; "kinds" says
++ * how many there are and which are buffers. The answer is x0 (0: the call was made) and x1 to x3 (the result). An interrupted
++ * call (1) goes on with the session it gives; a busy one (-12) is made again.
+  */
+ static uint32_t
+ tz_raw(uint32_t function, uint64_t kinds, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t r[7])
+@@ -592,15 +594,18 @@ tz_ask(void)
+ }
+ 
+ /*
+- * Memory of this processor that the modem can use too. The call takes three lists: the memory, who has it now and who will.
+- * It is not undone: the modem would fail on its next access.
++ * Memory of this processor that goes to others, up to three. The call takes three lists: the memory, who has it now and who will.
++ * It is not undone: they would fail on their next access.
+  */
+ int
+-cepheus_modem_share(uint64_t pa, uint64_t size)
++cepheus_modem_give(uint64_t pa, uint64_t size, const uint32_t *who, uint32_t n)
+ {
+ 	static vm_offset_t page;
+ 	uint64_t r[7];
+ 
++	if (n == 0 || n > 3) {
++		return EINVAL;
++	}
+ 	if (!page && kmem_alloc_contig(kernel_map, &page, PAGE_SIZE, PAGE_MASK, (ppnum_t)atop(0xffffffffu), 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		return ENOMEM;
+@@ -614,22 +619,38 @@ cepheus_modem_share(uint64_t pa, uint64_t size)
+ 	memory[0] = pa;
+ 	memory[1] = size;
+ 	now[0] = TZ_US;
+-	for (unsigned i = 0; i < 2; ++i) {              /* number, permission to read and write, and an unused address and size */
++	for (uint32_t i = 0; i < n; ++i) {              /* number, permission to read and write, and an unused address and size */
+ 		bzero(then + 6 * i, 24);
+-		then[6 * i] = i ? TZ_THE_MODEM : TZ_US;
++		then[6 * i] = who[i];
+ 		then[6 * i + 1] = 6;
+ 	}
+ 	rest[0] = 4;                                    /* bytes of the list of who has it now */
+ 	rest[1] = at + 192;
+-	rest[2] = 48;
++	rest[2] = 24 * n;
+ 	rest[3] = 0;
+-	flush_dcache64((addr64_t)at, 256, TRUE);
++	flush_dcache64((addr64_t)at, 320, TRUE);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	uint32_t resumed = tz_raw(TZ_SHARE, 7 | 1 << 4 | 1 << 8 | 1 << 12, at, 16, at + 128, at + 64, r);
+-	MD_LOG("TrustZone, share memory: 0x%llx 0x%llx (resumed %u times)\n", r[0], r[1], resumed);
++	MD_LOG("TrustZone, 0x%llx bytes at 0x%llx for %u: 0x%llx 0x%llx (resumed %u times)\n", size, pa, n, r[0], r[1], resumed);
+ 	return r[0] == 0 && r[1] == 0 ? 0 : EPERM;
+ }
+ 
++int
++cepheus_modem_share(uint64_t pa, uint64_t size)
++{
++	static const uint32_t who[2] = { TZ_US, TZ_THE_MODEM };
++
++	return cepheus_modem_give(pa, size, who, 2);
++}
++
++uint8_t *
++cepheus_modem_memory(uint32_t size)
++{
++	vm_offset_t va = 0;
++
++	return kmem_alloc(kernel_map, &va, round_page(size), KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS ? (uint8_t *)va : NULL;
++}
++
+ /* ---- the image ---- */
+ 
+ struct md_part {
+@@ -958,15 +979,18 @@ md_undo(void)
+ }
+ 
+ static void
+-md_run(bool net)
++md_run(bool net, bool wifi)
+ {
+ 	uint64_t r;
+-	uint32_t flags, at, state = 0;
++	uint32_t flags, at, state = 0, node, port;
+ 
+ 	int error = md_check();
+ 	if (error) {
+ 		return;
+ 	}
++	if (wifi && wlfw_prepare() != 0) {
++		return;
++	}
+ 	if (net && (error = link_prepare()) != 0) {
+ 		MD_LOG("the messages cannot be prepared (%d)\n", error);
+ 		return;
+@@ -1055,7 +1079,7 @@ md_run(bool net)
+ 		if (net && link_poll()) {
+ 			worked = link_ms();
+ 		}
+-		if (net && !wlan && link_has(LINK_WLFW)) {
++		if (net && !wlan && link_find(LINK_WLFW, &node, &port)) {
+ 			wlan = true;
+ 			MD_LOG("the Wi-Fi firmware answers after %llu ms\n", ms);
+ 			link_show();
+@@ -1072,7 +1096,7 @@ md_run(bool net)
+ 	md_stop(ready && !(state & P2P_FATAL));
+ }
+ 
+-static void
++static bool
+ md_radio(void)
+ {
+ 	static const char *const res[] = { "ldoa1", "ldoa7", "ldoc2", "ldoc11", "rfclka2" };
+@@ -1088,10 +1112,12 @@ md_radio(void)
+ 	}
+ 	if (ok == sizeof(res) / sizeof(res[0]) && md_map() == 0 && aop_send("{class: clock, res: qdss, val: 1}") == 0) {
+ 		MD_LOG("the Wi-Fi chip has power and clock\n");
++		return true;
+ 	}
++	return false;
+ }
+ 
+-enum { MD_DO_CHECK, MD_DO_TZ, MD_DO_RADIO, MD_DO_MODEM, MD_DO_NET, MD_DO_NET_1, MD_DO_NET_R };
++enum { MD_DO_CHECK, MD_DO_TZ, MD_DO_RADIO, MD_DO_MODEM, MD_DO_NET, MD_DO_NET_1, MD_DO_NET_R, MD_DO_WIFI };
+ 
+ /* These take seconds: not in the thread of the network. */
+ static void
+@@ -1105,17 +1131,18 @@ md_thread(void *what, __unused wait_result_t w)
+ 		tz_ask();
+ 		break;
+ 	case MD_DO_RADIO:
+-		md_radio();
++		(void)md_radio();
+ 		break;
+ 	case MD_DO_MODEM:
+-		md_run(false);
++		md_run(false, false);
+ 		break;
+ 	default:
+ 		rfs_first = (int)(uintptr_t)what == MD_DO_NET_1;
+-		if ((int)(uintptr_t)what == MD_DO_NET_R) {
+-			md_radio();
++		if ((int)(uintptr_t)what >= MD_DO_NET_R && !md_radio()) {
++			MD_LOG("without the power of the Wi-Fi chip there is no test\n");
++			break;
+ 		}
+-		md_run(true);
++		md_run(true, (int)(uintptr_t)what == MD_DO_WIFI);
+ 		break;
+ 	}
+ 	MD_LOG("end\n");
+@@ -1154,6 +1181,8 @@ cepheus_modem_console(const char *line)
+ 		what = MD_DO_NET_1;
+ 	} else if (strcmp(line, "net on r") == 0) {
+ 		what = MD_DO_NET_R;
++	} else if (strcmp(line, "wifi on") == 0) {
++		what = MD_DO_WIFI;
+ 	} else {
+ 		return false;
+ 	}
+diff --git a/bsd/dev/cepheus_wlan.c b/bsd/dev/cepheus_wlan.c
+index 0875ce3..497e192 100644
+--- a/bsd/dev/cepheus_wlan.c
++++ b/bsd/dev/cepheus_wlan.c
+@@ -728,6 +728,6 @@ cepheus_wlan_console(const char *line)
+ 			return;
+ 		}
+ 	}
+-	printf("CEPHEUS WLAN: read only: parts | fw | power | smem | smmu | check | tz | state; they act: radio on | modem on | net on | modem off\n");
++	printf("CEPHEUS WLAN: read only: parts | fw | power | smem | smmu | check | tz | state; they act: radio on | modem on | net on | wifi on | modem off\n");
+ }
+ #endif /* ARM64_BOARD_CONFIG_CEPHEUS */
+diff --git a/bsd/dev/cepheus_wlan.h b/bsd/dev/cepheus_wlan.h
+index 4cc3876..423971c 100644
+--- a/bsd/dev/cepheus_wlan.h
++++ b/bsd/dev/cepheus_wlan.h
+@@ -50,5 +50,7 @@ uintptr_t cepheus_smem_item(uint32_t item, uint32_t create, uint32_t *size);
+ void cepheus_smem_ring(unsigned bell);
+ void cepheus_modem_pause(int ms);
+ int cepheus_modem_share(uint64_t pa, uint64_t size);    /* the modem can use it too, from now until the restart */
++int cepheus_modem_give(uint64_t pa, uint64_t size, const uint32_t *who, uint32_t n);    /* the same, but only they can (3 at most) */
++uint8_t *cepheus_modem_memory(uint32_t size);           /* for data, never freed; NULL: no room */
+ bool cepheus_modem_console(const char *line);   /* false: not one of its commands */
+ #endif /* CEPHEUS_WLAN_H */
+diff --git a/bsd/dev/cepheus_wlfw.c b/bsd/dev/cepheus_wlfw.c
+new file mode 100644
+index 0000000..1553d62
+--- /dev/null
++++ b/bsd/dev/cepheus_wlfw.c
+@@ -0,0 +1,535 @@
++/*
++ * Wi-Fi of the Mi 9, first half of step W4: the conversation with the Wi-Fi firmware until the radio is calibrated.
++ *
++ * The firmware runs inside the modem and offers the service 0x45. This processor asks and it answers, one question at a time:
++ * who we are, which memory it wants for itself, which board this is, and the file with the data of that board. Then it calibrates
++ * the radio and says that it is ready. Nothing is sent over the air here: for that it must be told to work, which is the next
++ * step.
++ *
++ * The board file is only read, from the modem partition of the phone. The memory that is given away (1 MiB, reserved for this in
++ * the device tree) does not come back until the restart.
++ *
++ * Written for this kernel from the facts of the protocol (numbers of the messages and fields, order of the steps) as seen in
++ * Linux (ath10k: qmi.c, qmi_wlfw_v01.c), in the public Xiaomi sources (icnss) and in ios-flame
++ * (github.com/TajSmales/ios-flame). No code was copied.
++ */
++#if defined(ARM64_BOARD_CONFIG_CEPHEUS)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <vm/pmap.h>
++#include <libkern/libkern.h>
++#include "cepheus_wlan.h"
++#include "cepheus_link.h"
++
++extern boolean_t pmap_valid_page(ppnum_t pn);
++
++#define WF_LOG(...)     printf("CEPHEUS WLFW: " __VA_ARGS__)
++
++#define WF_PORT         LINK_WLFW_PORT
++#define WF_PA           0x8bc00000u     /* memory for the firmware: pil_wlan_fw_mem and wlan-msa-memory in the device tree */
++#define WF_SIZE         0x00100000u
++#define WF_PIECE        6144u           /* of the board file, in each message */
++#define WF_BOARD_MAX    65536u
++#define WF_REGIONS      4u
++#define WF_ANSWER_MS    15000u
++#define WF_READY_MS     60000u
++
++enum {                                  /* the messages */
++	M_REGISTER = 0x20, M_READY = 0x21, M_CAPABILITIES = 0x24, M_BOARD = 0x25, M_CALIBRATION = 0x26, M_MEMORY_READY = 0x2b,
++	M_PINS = 0x2c, M_MEMORY = 0x2d, M_MEMORY_GIVEN = 0x2e, M_ABOUT_US = 0x34,
++};
++
++enum wf_step {
++	S_OFF, S_REGISTER, S_ABOUT_US, S_MEMORY, S_GIVE, S_MEMORY_GIVEN, S_CAPABILITIES, S_MEMORY_WAIT, S_BOARD, S_CALIBRATION,
++	S_READY_WAIT, S_READY, S_FAILED,
++};
++static const char *const wf_names[] = {
++	"not started", "asking for its news", "telling about us", "asking for its memory", "giving the memory",
++	"telling that it has the memory", "asking what it is", "waiting for it to take the memory", "sending the board file",
++	"asking for the calibration", "waiting for the calibration", "READY", "FAILED",
++};
++
++static struct {
++	bool wanted, asked;             /* asked: a question is waiting for its answer */
++	enum wf_step step;
++	uint64_t since;
++	uint32_t node, port;
++	uint16_t txn, message;
++	bool memory_ready, ready, given;
++	struct {
++		uint64_t pa;
++		uint32_t size;
++		bool secure;
++	} region[WF_REGIONS];
++	uint32_t regions;
++	uint32_t board;                 /* number of the board */
++	uint8_t *file;
++	uint32_t file_size, sent, piece;
++	unsigned starts;
++} wf;
++
++static struct {
++	uint32_t n;
++	uint8_t data[LINK_LONG - LINK_HEADER];
++} ask;
++
++static uint32_t
++wf_get(const uint8_t *p, uint32_t bytes)
++{
++	uint32_t v = 0;
++
++	for (uint32_t i = 0; i < bytes; ++i) {
++		v |= (uint32_t)p[i] << (8 * i);
++	}
++	return v;
++}
++
++static void
++wf_go(enum wf_step step)
++{
++	if (step != wf.step && step != S_OFF && step < S_READY) {
++		WF_LOG("%s\n", wf_names[step]);
++	}
++	wf.step = step;
++	wf.asked = false;
++	wf.since = link_ms();
++}
++
++static void
++wf_fail(const char *why, uint32_t a, uint32_t b)
++{
++	WF_LOG("FAILED while %s: %s (0x%x 0x%x)\n", wf_names[wf.step], why, a, b);
++	wf_go(S_FAILED);
++}
++
++/* ---- writing a question ---- */
++
++static void
++ask_begin(uint16_t message)
++{
++	wf.message = message;
++	ask.n = 7;
++}
++
++static void
++ask_bytes(const void *data, uint32_t len)
++{
++	if (len <= sizeof(ask.data) - ask.n) {
++		memcpy(ask.data + ask.n, data, len);
++		ask.n += len;
++	}
++}
++
++static void
++ask_number(uint8_t field, uint64_t value, uint8_t len)
++{
++	const uint8_t head[3] = { field, len, 0 };
++
++	ask_bytes(head, sizeof(head));
++	ask_bytes(&value, len);
++}
++
++/* If there is no room in the queue now, the next turn tries again. */
++static void
++ask_send(void)
++{
++	uint16_t txn = wf.txn == UINT16_MAX ? 1 : wf.txn + 1;
++	const uint8_t head[7] = {
++		0, (uint8_t)txn, (uint8_t)(txn >> 8), (uint8_t)wf.message, (uint8_t)(wf.message >> 8), (uint8_t)(ask.n - 7),
++		(uint8_t)((ask.n - 7) >> 8),
++	};
++
++	memcpy(ask.data, head, sizeof(head));
++	if (link_send(WF_PORT, wf.node, wf.port, ask.data, ask.n)) {
++		wf.txn = txn;
++		wf.asked = true;
++		wf.since = link_ms();
++	}
++}
++
++/* ---- the board file ---- */
++
++static int
++board_load(void)
++{
++	struct cepheus_fw_file f;
++	char name[16] = "bdwlan.bin";
++
++	if (wf.file) {
++		return 0;
++	}
++	int error = cepheus_fw_open();
++	if (error) {
++		return error;
++	}
++	/* 0xff: not programmed. The names end in "bNN" up to 0xfe and in three digits from there on */
++	if (wf.board != 0xffu) {
++		(void)snprintf(name, sizeof(name), wf.board < 0xffu ? "bdwlan.b%02x" : "bdwlan.%03x", wf.board);
++		error = wf.board <= 0xfffu ? cepheus_fw_find(name, &f) : ENOENT;
++	} else {
++		error = ENOENT;
++	}
++	if (error == ENOENT) {
++		if (wf.board != 0xffu) {
++			WF_LOG("there is no file for the board 0x%x: the general one is used\n", wf.board);
++		}
++		(void)strlcpy(name, "bdwlan.bin", sizeof(name));
++		error = cepheus_fw_find(name, &f);
++	}
++	if (error) {
++		return error;
++	}
++	if (f.size == 0 || f.size > WF_BOARD_MAX) {
++		return EFBIG;
++	}
++	uint8_t *data = cepheus_modem_memory(f.size);
++	if (!data) {
++		return ENOMEM;
++	}
++	if ((error = cepheus_fw_read(&f, 0, data, f.size)) != 0) {
++		return error;
++	}
++	wf.file = data;
++	wf.file_size = f.size;
++	WF_LOG("board file %s, %u bytes\n", name, f.size);
++	return 0;
++}
++
++/* ---- the answers ---- */
++
++/* A field of a message, or NULL. The length is that of the field. */
++static const uint8_t *
++field(const uint8_t *p, uint32_t len, uint8_t number, uint32_t *size)
++{
++	for (uint32_t at = 0; len - at >= 3;) {
++		uint32_t n = wf_get(p + at + 1, 2);
++		if (n > len - at - 3) {
++			break;
++		}
++		if (p[at] == number) {
++			*size = n;
++			return p + at + 3;
++		}
++		at += 3 + n;
++	}
++	*size = 0;
++	return NULL;
++}
++
++/* The memory that it wants: a count, and 13 bytes each (address, size, whether only the processor of the firmware uses it). */
++static void
++memory_answer(const uint8_t *p, uint32_t len)
++{
++	uint32_t size;
++	const uint8_t *f = field(p, len, 3, &size);
++	uint32_t n = f && size ? f[0] : 0;
++
++	if (n == 0 || n > WF_REGIONS || size < 1 + 13 * n) {
++		wf_fail("an odd list of memory", n, size);
++		return;
++	}
++	for (uint32_t i = 0; i < n; ++i) {
++		const uint8_t *r = f + 1 + 13 * i;
++		uint64_t pa = wf_get(r, 4) | (uint64_t)wf_get(r + 4, 4) << 32;
++		uint32_t bytes = wf_get(r + 8, 4);
++		WF_LOG("it wants 0x%x bytes at 0x%llx%s\n", bytes, pa, r[12] ? ", private" : "");
++		if (pa < WF_PA || pa > WF_PA + WF_SIZE || bytes == 0 || bytes > WF_PA + WF_SIZE - pa || ((pa | bytes) & 0xfffu)) {
++			wf_fail("memory that is not reserved for it", (uint32_t)pa, bytes);
++			return;
++		}
++		wf.region[i].pa = pa;
++		wf.region[i].size = bytes;
++		wf.region[i].secure = r[12] != 0;
++	}
++	wf.regions = n;
++	wf_go(S_GIVE);
++}
++
++static void
++capabilities_answer(const uint8_t *p, uint32_t len)
++{
++	uint32_t size, n;
++	const uint8_t *f = field(p, len, 0x10, &size);
++	char text[40];
++
++	if (f && size >= 8) {
++		WF_LOG("chip 0x%x, family 0x%x\n", wf_get(f, 4), wf_get(f + 4, 4));
++	}
++	f = field(p, len, 0x11, &size);
++	wf.board = f && size >= 4 ? wf_get(f, 4) : 0xffu;
++	f = field(p, len, 0x12, &size);
++	WF_LOG("board 0x%x, system 0x%x\n", wf.board, f && size >= 4 ? wf_get(f, 4) : 0);
++	f = field(p, len, 0x13, &size);
++	if (f && size >= 4) {
++		uint32_t have = size >= 5 ? MIN(f[4], size - 5) : 0;    /* the text has its length in front */
++		for (n = 0; n < have && n < sizeof(text) - 1 && f[5 + n] >= 0x20 && f[5 + n] < 0x7f; ++n) {
++			text[n] = (char)f[5 + n];
++		}
++		text[n] = 0;
++		WF_LOG("firmware 0x%x of %s\n", wf_get(f, 4), text);
++	}
++	wf_go(S_MEMORY_WAIT);
++}
++
++static void
++answer(const uint8_t *p, uint32_t len)
++{
++	uint32_t size;
++	const uint8_t *r = field(p, len, 2, &size);
++	uint32_t bad = r && size >= 4 ? wf_get(r, 2) : 1, why = r && size >= 4 ? wf_get(r + 2, 2) : 0xffffu;
++	const uint8_t *f;
++
++	wf.asked = false;
++	switch (wf.step) {
++	case S_REGISTER:
++		if (bad) {
++			break;
++		}
++		f = field(p, len, 0x10, &size);
++		if (f && size >= 1 && (f[0] & 2u)) {
++			WF_LOG("it was already calibrated\n");
++			wf_go(S_READY_WAIT);
++			wf.ready = true;
++			return;
++		}
++		wf_go(S_ABOUT_US);
++		return;
++	case S_ABOUT_US:
++		if (bad) {
++			WF_LOG("it does not want to know about us (%u): older firmware, goes on\n", why);
++		}
++		wf_go(S_MEMORY);
++		return;
++	case S_MEMORY:
++		if (bad) {
++			break;
++		}
++		memory_answer(p, len);
++		return;
++	case S_MEMORY_GIVEN:
++		if (bad) {
++			break;
++		}
++		wf_go(S_CAPABILITIES);
++		return;
++	case S_CAPABILITIES:
++		if (bad) {
++			break;
++		}
++		capabilities_answer(p, len);
++		return;
++	case S_BOARD: {
++		bool last = wf.sent + WF_PIECE >= wf.file_size;
++		if (bad && !last) {
++			break;
++		}
++		if (bad) {
++			WF_LOG("it complains at the end of the file (%u); Linux sees it in other phones and goes on\n", why);
++		}
++		wf.sent += MIN(WF_PIECE, wf.file_size - wf.sent);
++		++wf.piece;
++		wf_go(last ? S_CALIBRATION : S_BOARD);
++		return;
++	}
++	case S_CALIBRATION:
++		if (bad) {
++			break;
++		}
++		wf_go(S_READY_WAIT);
++		return;
++	default:
++		return;
++	}
++	wf_fail("it says no", wf.message, why);
++}
++
++void
++wlfw_packet(const struct link_from *from, const uint8_t *data, uint32_t len)
++{
++	if (from->to != WF_PORT || from->node != wf.node || from->port != wf.port || len < 7 || wf_get(data + 5, 2) > len - 7) {
++		return;
++	}
++	uint32_t txn = wf_get(data + 1, 2), message = wf_get(data + 3, 2), n = wf_get(data + 5, 2);
++	if (data[0] == 2) {
++		if (wf.asked && txn == wf.txn && message == wf.message) {
++			answer(data + 7, n);
++		}
++	} else if (data[0] == 4) {
++		if (message == M_MEMORY_READY) {
++			wf.memory_ready = true;
++		} else if (message == M_READY) {
++			wf.ready = true;
++		} else if (message == M_PINS) {
++			uint32_t size, bad[3];
++			for (uint8_t i = 0; i < 3; ++i) {
++				const uint8_t *f = field(data + 7, n, 0x10 + i, &size);
++				bad[i] = f && size >= 4 ? wf_get(f, 4) : 0;
++			}
++			WF_LOG("connections with the radio: 0x%x 0x%x 0x%x\n", bad[0], bad[1], bad[2]);
++		}
++	}
++}
++
++/* ---- the steps ---- */
++
++/* Once for each start of the phone: the firmware keeps it even if it starts again. */
++static void
++memory_give(void)
++{
++	static const uint32_t who[3] = { 15, 24, 25 };          /* the modem, the Wi-Fi and its copy engines */
++
++	for (uint32_t i = 0; i < wf.regions && !wf.given; ++i) {
++		int error = cepheus_modem_give(wf.region[i].pa, wf.region[i].size, who, wf.region[i].secure ? 2 : 3);
++		if (error) {
++			wf_fail("TrustZone does not give the memory", i, (uint32_t)error);
++			return;
++		}
++	}
++	wf.given = true;
++	wf_go(S_MEMORY_GIVEN);
++}
++
++static void
++board_piece(void)
++{
++	int error = board_load();
++
++	if (error) {
++		wf_fail("no board file", (uint32_t)error, wf.board);
++		return;
++	}
++	uint32_t n = MIN(WF_PIECE, wf.file_size - wf.sent);
++	const uint8_t head[5] = { 0x13, (uint8_t)(n + 2), (uint8_t)((n + 2) >> 8), (uint8_t)n, (uint8_t)(n >> 8) };
++	ask_begin(M_BOARD);
++	ask_number(0x01, 1, 1);
++	ask_number(0x10, 0, 4);
++	ask_number(0x11, wf.file_size, 4);
++	ask_number(0x12, wf.piece, 4);
++	ask_bytes(head, sizeof(head));
++	ask_bytes(wf.file + wf.sent, n);
++	ask_number(0x14, wf.sent + n == wf.file_size, 1);
++	ask_send();
++}
++
++int
++wlfw_prepare(void)
++{
++	for (uint32_t o = 0; o < WF_SIZE; o += PAGE_SIZE) {
++		if (pmap_valid_page((ppnum_t)atop(WF_PA + o))) {
++			WF_LOG("iOS uses the memory of the Wi-Fi firmware at 0x%x\n", WF_PA + o);
++			return EBUSY;
++		}
++	}
++	wf.wanted = true;
++	return 0;
++}
++
++void
++wlfw_gone(void)
++{
++	if (wf.wanted && wf.step != S_OFF) {
++		WF_LOG("the firmware went away while %s\n", wf_names[wf.step]);
++		wf_go(S_OFF);
++	}
++}
++
++bool
++wlfw_poll(void)
++{
++	enum wf_step before = wf.step;
++	bool asked = wf.asked;
++
++	if (!wf.wanted || wf.step >= S_READY) {
++		return false;
++	}
++	uint64_t ms = link_ms() - wf.since;
++	if (wf.step != S_OFF && wf.step != S_GIVE && ms > (wf.step == S_READY_WAIT ? WF_READY_MS : WF_ANSWER_MS)) {
++		wf_fail("no answer", wf.message, wf.asked);
++		return true;
++	}
++	if (wf.asked) {
++		return false;
++	}
++	switch (wf.step) {
++	case S_OFF:
++		if (!link_find(LINK_WLFW, &wf.node, &wf.port)) {
++			return false;
++		}
++		if (wf.starts++ == 3) {
++			WF_LOG("it starts again and again: left alone\n");
++			wf_go(S_FAILED);
++			return true;
++		}
++		wf.memory_ready = wf.ready = false;
++		wf.sent = wf.piece = 0;
++		wf_go(S_REGISTER);
++		break;
++	case S_REGISTER:
++		ask_begin(M_REGISTER);
++		ask_number(0x10, 1, 1);                         /* tell us: ready, memory taken, connections */
++		ask_number(0x13, 1, 1);
++		ask_number(0x14, 1, 1);
++		ask_number(0x15, 0x4b4e454cu, 4);               /* the name that Linux gives */
++		ask_send();
++		break;
++	case S_ABOUT_US:
++		ask_begin(M_ABOUT_US);
++		ask_number(0x10, 0, 4);
++		ask_send();
++		break;
++	case S_MEMORY:
++		ask_begin(M_MEMORY);
++		ask_number(0x01, WF_PA, 8);
++		ask_number(0x02, WF_SIZE, 4);
++		ask_send();
++		break;
++	case S_GIVE:
++		if (ms < 20) {                                  /* Linux waits too: the modem can fail if it is given at once */
++			return false;
++		}
++		memory_give();
++		break;
++	case S_MEMORY_GIVEN:
++		ask_begin(M_MEMORY_GIVEN);
++		ask_send();
++		break;
++	case S_CAPABILITIES:
++		ask_begin(M_CAPABILITIES);
++		ask_send();
++		break;
++	case S_MEMORY_WAIT:
++		if (!wf.memory_ready) {
++			return false;
++		}
++		wf_go(S_BOARD);
++		break;
++	case S_BOARD:
++		board_piece();
++		break;
++	case S_CALIBRATION:
++		ask_begin(M_CALIBRATION);
++		ask_number(0x01, 0, 1);                         /* we keep no earlier calibration: do all of it */
++		ask_send();
++		break;
++	case S_READY_WAIT:
++		if (!wf.ready) {
++			return false;
++		}
++		wf_go(S_READY);
++		WF_LOG("THE RADIO IS CALIBRATED AND READY\n");
++		break;
++	default:
++		return false;
++	}
++	return wf.step != before || wf.asked != asked;
++}
++
++void
++wlfw_show(void)
++{
++	if (wf.wanted) {
++		WF_LOG("%s; %u starts of the firmware\n", wf_names[wf.step], wf.starts);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_CEPHEUS */
