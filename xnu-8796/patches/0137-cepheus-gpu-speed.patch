@@ -1,0 +1,458 @@
+diff --git a/bsd/dev/cepheus_gpu.c b/bsd/dev/cepheus_gpu.c
+index bec3bbe..0a13900 100644
+--- a/bsd/dev/cepheus_gpu.c
++++ b/bsd/dev/cepheus_gpu.c
+@@ -845,7 +845,7 @@ gpu_core_wr_ok(uint32_t off)
+ 		{ 0x0011, 0x0011 }, { 0x0016, 0x0016 }, { 0x001f, 0x001f },     /* RBBM: GBIF QoS, GBIF halt, hang detection */
+ 		{ 0x0037, 0x0038 }, { 0x0043, 0x0043 },                         /* RBBM_INT_CLEAR_CMD, RBBM_INT_0_MASK, RBBM_SW_RESET_CMD */
+ 		{ 0x0800, 0x0802 }, { 0x0807, 0x0808 }, { 0x0830, 0x0831 },     /* CP_RB_BASE, _CNTL, _WPTR, CP_SQE_CNTL, _INSTR_BASE */
+-		{ 0x0842, 0x0842 }, { 0x084f, 0x086f }, { 0x08c1, 0x08c3 }, { 0x098d, 0x098d },     /* CP: address mode, PROTECT, ROQ and pool sizes, AHB */
++		{ 0x0500, 0x0500 }, { 0x0842, 0x0842 }, { 0x084f, 0x086f }, { 0x08c1, 0x08c3 }, { 0x08d0, 0x08d0 }, { 0x098d, 0x098d },     /* CP: address mode, PROTECT, ROQ and pool sizes, AHB */
+ 		{ 0x0c01, 0x0c01 }, { 0x0e00, 0x0e00 }, { 0x0e05, 0x0e0e }, { 0x0e17, 0x0e19 },         /* VSC, UCHE */
+ 		{ 0x3c03, 0x3c06 }, { 0x3c45, 0x3c45 },                         /* GBIF_QSB_SIDE0..3, GBIF_HALT */
+ 		{ 0x8601, 0x8601 }, { 0x8e05, 0x8e05 }, { 0x9601, 0x9601 }, { 0x9e00, 0x9e01 },         /* GRAS, RB, VPC, PC */
+@@ -1417,6 +1417,8 @@ struct au_step {
+ #define AU_WO(a, v)             { (a), (v), 0, 0, 0 }           /* write only, or it changes by itself */
+ #define AU_P(a, m, v, t)        { (a), (v), (m), 0, (t) }
+ 
++static bool job_ready;                          /* the GPU is on */
++
+ static bool
+ au_run(const char *what, const struct au_step *s, unsigned n)
+ {
+@@ -1442,7 +1444,9 @@ au_run(const char *what, const struct au_step *s, unsigned n)
+ 			return false;
+ 		}
+ 	}
+-	printf("CEPHEUS GPU: auto: %s: ok\n", what);
++	if (!job_ready) {                       /* after the start up, only what fails */
++		printf("CEPHEUS GPU: auto: %s: ok\n", what);
++	}
+ 	return true;
+ }
+ #define AU_RUN(what, table) au_run(what, table, sizeof(table) / sizeof((table)[0]))
+@@ -1594,13 +1598,64 @@ au_vote(const uint16_t *own, unsigned nown, const uint16_t *mx, unsigned nmx, ui
+ 	return true;
+ }
+ 
++static uint32_t gpu_limit;                      /* MHz, boot-arg cepheusgpumhz; 0: 257 MHz and no vote for the RAM, as before */
++
++/*
++ * The speeds of the GPU: clock, voltage level of gfx.lvl and row of gpu_bus, as in the public device tree of this phone
++ * (sm8150-v2.dtsi). No 675 MHz: only some chips take it (fuse).
++ */
++static const struct { uint32_t khz, level, bus; } gpu_steps[] = {
++	{ 0, 0, 0 }, { 257000, 0x40, 3 }, { 345000, 0x80, 3 }, { 427000, 0xc0, 6 }, { 499200, 0xe0, 9 }, { 585000, 0x100, 11 },
++};
++#define GPU_STEPS       (sizeof(gpu_steps) / sizeof(gpu_steps[0]))
++/* The same file: bandwidth with the RAM, KB/s of each channel */
++static const uint32_t gpu_bus[] = { 0, 795000, 1195000, 1799000, 2183000, 2719000, 3067000, 4063000, 5407000, 6215000, 7211000, 8363000 };
++#define GPU_BUSES       (sizeof(gpu_bus) / sizeof(gpu_bus[0]))
++static bool gpu_bus_ready;                      /* the GMU has these rows; otherwise only row 0, "off" */
++
++/*
++ * The votes of the rows of gpu_bus. Each resource has in the cmd-db how to count: bytes per unit, width and clock domain. Bits of a
++ * vote: 30 the last one of its domain, 29 valid, 13:0 peak. ACV is not a bandwidth but a mask of who asks: 8.
++ */
++static bool
++au_buses(uint32_t bw[159])
++{
++	static const struct { const char *name; uint32_t width; } bcm[] = { { "SH0", 16 }, { "MC0", 4 }, { "ACV", 0 } };
++	uint32_t unit[3], width[3], domain[3];
++	for (unsigned i = 0; i < 3; ++i) {
++		uint16_t aux[16] = { 0 };
++		unsigned n = 0;
++		uint32_t addr = au_resource(bcm[i].name, aux, &n);
++		unit[i] = aux[0] | (uint32_t)aux[1] << 16;
++		width[i] = aux[2];
++		domain[i] = aux[3] & 0xffu;
++		printf("CEPHEUS GPU: auto: %s: unidad %u, ancho %u, dominio %u\n", bcm[i].name, unit[i], width[i], domain[i]);
++		if (!addr || n < 4 || (bcm[i].width && (unit[i] < 1000 || !width[i] || width[i] > 256))) {
++			return false;
++		}
++		bw[23 + i] = addr;
++	}
++	for (unsigned row = 0; row < GPU_BUSES; ++row) {
++		for (unsigned i = 0; i < 3; ++i) {
++			uint64_t peak = bcm[i].width ? (uint64_t)gpu_bus[row] * width[i] / bcm[i].width * 1000 / unit[i] : 8;
++			peak = peak < 1 ? 1 : peak > 0x3fff ? 0x3fff : peak;
++			bw[31 + 8 * row + i] = (i == 2 || domain[i] != domain[i + 1] ? 1u << 30 : 0) | (row ? 1u << 29 | (uint32_t)peak : 0);
++		}
++	}
++	bw[0] = GPU_BUSES;
++	bw[4] = 0;
++	for (unsigned i = 0; i < 3; ++i) {
++		bw[4] |= (bw[31 + i] >> 30) << i;       /* wait for the ones that close a domain */
++	}
++	printf("CEPHEUS GPU: auto: memoria: fila 3 %08x %08x, fila 11 %08x %08x %08x\n", bw[55], bw[56], bw[119], bw[120], bw[121]);
++	return true;
++}
++
+ /* The bodies of PERF_TABLE and BW_TABLE, from the cmd-db of this phone */
+ static bool
+ au_tables(uint32_t perf[58], uint32_t bw[159])
+ {
+-	static const struct { uint32_t khz, level; } gpu[] = {      /* no 675 MHz: only some chips take it (fuse) */
+-		{ 0, 0 }, { 257000, 0x40 }, { 345000, 0x80 }, { 427000, 0xc0 }, { 499200, 0xe0 }, { 585000, 0x100 },
+-	}, gmu[] = { { 0, 0 }, { 200000, 0x30 } };
++	static const struct { uint32_t khz, level; } gmu[] = { { 0, 0 }, { 200000, 0x30 } };
+ 	static const struct { const char *name; uint32_t addr; } need[] = {
+ 		{ "MC0", 0x50000 }, { "SH0", 0x5003c }, { "ACV", 0x5000c }, { "SH2", 0x50034 }, { "SN15", 0x5007c }, { "SN3", 0x5004c },
+ 		{ "mx.lvl", 0x30010 }, { "cx.lvl", 0x30000 }, { "xo.lvl", 0x30090 },
+@@ -1627,12 +1682,12 @@ au_tables(uint32_t perf[58], uint32_t bw[159])
+ 	perf[0] = 6;
+ 	perf[1] = 2;
+ 	for (unsigned i = 0; i < 6; ++i) {
+-		if (!au_vote(gfx, ngfx, mx, nmx, gpu[i].level, &perf[2 + 3 * i])) {
+-			printf("CEPHEUS GPU: auto: gfx.lvl no tiene el nivel %#x\n", gpu[i].level);
++		if (!au_vote(gfx, ngfx, mx, nmx, gpu_steps[i].level, &perf[2 + 3 * i])) {
++			printf("CEPHEUS GPU: auto: gfx.lvl no tiene el nivel %#x\n", gpu_steps[i].level);
+ 			return false;
+ 		}
+ 		perf[3 + 3 * i] = 0xffffffffu;
+-		perf[4 + 3 * i] = gpu[i].khz;
++		perf[4 + 3 * i] = gpu_steps[i].khz;
+ 	}
+ 	for (unsigned i = 0; i < 2; ++i) {
+ 		if (!au_vote(cx, ncx, mx, nmx, gmu[i].level, &perf[50 + 2 * i])) {
+@@ -1641,7 +1696,7 @@ au_tables(uint32_t perf[58], uint32_t bw[159])
+ 		}
+ 		perf[51 + 2 * i] = gmu[i].khz;
+ 	}
+-	/* shortcut: a single DDR level ("off"), like Linux; vote real bandwidth when the GPU has to be fast */
++	/* A single DDR row ("off"), like Linux for this GPU; with cepheusgpumhz, all of them */
+ 	static const uint32_t head[] = {
+ 		1, 3, 3, 1, 1, 0x50034, 0x5007c, 0x5004c, 0, 0, 0, 0x40000000, 0, 0x40000000, 0, 0, 0,
+ 		0x60000001, 0x20000001, 0x60000001, 0, 0, 0, 0x50000, 0x5003c, 0x5000c, 0, 0, 0, 0, 0,
+@@ -1649,6 +1704,16 @@ au_tables(uint32_t perf[58], uint32_t bw[159])
+ 	};
+ 	bzero(bw, 159 * sizeof(*bw));
+ 	memcpy(bw, head, sizeof(head));
++	if (gpu_limit) {
++		static uint32_t all[159];
++		memcpy(all, bw, sizeof(all));
++		gpu_bus_ready = au_buses(all);
++		if (gpu_bus_ready) {
++			memcpy(bw, all, sizeof(all));
++		} else {
++			printf("CEPHEUS GPU: auto: la cmd-db no dice como pedir ancho de banda: sin el\n");
++		}
++	}
+ 	return true;
+ }
+ 
+@@ -1661,17 +1726,17 @@ au_hfi(const char *what, uint32_t id, const uint32_t *body, uint32_t len)
+ 	};
+ 	uint32_t n = len + 1;
+ 	au_flush(AU_HFI, 0x4000);
+-	uint32_t at = au_ram(AU_HFI + 0x44)[0], seq = at / 4 + 1, end = at + ((n + 3) & ~3u);
+-	if (end >= 0x400) {                     /* shortcut: no wrap around, enough for the start up */
+-		printf("CEPHEUS GPU: auto: la cola del GMU esta llena\n");
++	uint32_t at = au_ram(AU_HFI + 0x44)[0], seq = at / 4 + 1, words = (n + 3) & ~3u, end = (at + words) & 0x3ffu;
++	if (at >= 0x400) {
++		printf("CEPHEUS GPU: auto: la cola del GMU no vale\n");
+ 		return false;
+ 	}
+-	uint32_t *m = au_ram(AU_HFI + 0x1000 + 4 * at);
+-	m[0] = seq << 20 | (n & 0xffu) << 8 | id;
+-	for (uint32_t i = 1; i < end - at; ++i) {
+-		m[i] = i < n ? body[i - 1] : 0xfafafafau;
++	uint32_t *m = au_ram(AU_HFI + 0x1000);  /* 0x400 words, then it starts again */
++	m[at] = seq << 20 | (n & 0xffu) << 8 | id;
++	for (uint32_t i = 1; i < words; ++i) {
++		m[(at + i) & 0x3ffu] = i < n ? body[i - 1] : 0xfafafafau;
+ 	}
+-	au_flush(AU_HFI + 0x1000 + 4 * at, 4 * (end - at));
++	au_flush(AU_HFI + 0x1000, 0x1000);
+ 	au_flush(AU_HFI + 0x40, 0x40);          /* the GMU writes in this cache line too: fetch it again just before */
+ 	au_ram(AU_HFI + 0x44)[0] = end;
+ 	au_flush(AU_HFI + 0x40, 0x40);
+@@ -1967,7 +2032,6 @@ au_secure_and_test(const uint8_t *zap)
+ 	return gpu_cmd_zap("9c000") && au_secure_and_write();
+ }
+ 
+-static bool job_ready;
+ 
+ static void
+ gpu_cmd_auto(void)
+@@ -2253,11 +2317,136 @@ job_idle(void)
+ 	return false;
+ }
+ 
++/*
++ * Speed. Boot-arg cepheusgpumhz=N (default 0: 257 MHz always, and no vote for the RAM) or, live, "g speed N": with jobs the GPU goes to
++ * the highest step up to N MHz, and SPEED_IDLE_MS after the last one it goes back to the first. The GMU moves the clock and the voltage
++ * (PERF_TABLE) and the bandwidth of the RAM (BW_TABLE). The two sensors of the GPU are read every SPEED_TEMP_MS: from SPEED_HOT one step
++ * less each time, and one more below SPEED_WARM. Without sensors, the first step.
++ */
++#define TSENS0_PA       0x0c263000u         /* sensor 15: top of the GPU */
++#define TSENS1_PA       0x0c265000u         /* sensor 11: bottom */
++#define SPEED_HOT       800                 /* tenths of a degree, inside the chip; Linux acts at 95 degrees */
++#define SPEED_WARM      700
++#define SPEED_IDLE_MS   500u
++#define SPEED_TEMP_MS   500u
++
++static uint32_t speed_now = 1, speed_cap = GPU_STEPS - 1;       /* steps: the one voted, and the highest that the heat allows */
++static bool speed_dead;
++static uint64_t speed_checked, speed_used;                      /* mach_absolute_time */
++
++/* The hottest of the two, in tenths of a degree, or -1000 if one of them does not answer */
++static int
++gpu_temp(void)
++{
++	static vm_offset_t va[2];
++	static const struct { uint32_t pa, n; } at[2] = { { TSENS0_PA, 15 }, { TSENS1_PA, 11 } };
++	int max = -1000;
++	for (unsigned i = 0; i < 2; ++i) {
++		if (!va[i] && !(va[i] = ml_io_map(at[i].pa, 0x200))) {
++			return -1000;
++		}
++		const uint32_t v = *(volatile uint32_t *)(va[i] + 0xa0 + 4 * at[i].n);        /* bit 21 valid, 11:0 signed */
++		const int t = (int)(v & 0xfffu) - (v & 0x800u ? 0x1000 : 0);
++		if (!(v & 1u << 21) || t <= 0 || t >= 1300) {
++			return -1000;
++		}
++		max = t > max ? t : max;
++	}
++	return max;
++}
++
++static bool
++speed_past(uint64_t since, uint32_t ms)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
++	return ns > (uint64_t)ms * NSEC_PER_MSEC;
++}
++
++/* With the lock of the GPU, and no job in it. busy: a job comes now */
++static void
++speed_step(bool busy)
++{
++	uint32_t want = 1;
++	if (!job_ready || job_dead || speed_dead || (!gpu_limit && speed_now == 1)) {
++		return;
++	}
++	if (busy) {
++		speed_used = mach_absolute_time();
++	}
++	if (speed_checked == 0 || speed_past(speed_checked, SPEED_TEMP_MS)) {
++		speed_checked = mach_absolute_time();
++		const int t = gpu_temp();
++		const uint32_t cap = speed_cap;
++		speed_cap = t == -1000 ? 1 : t >= SPEED_HOT ? (cap > 1 ? cap - 1 : 1) : t < SPEED_WARM && cap < GPU_STEPS - 1 ? cap + 1 : cap;
++		if (speed_cap < cap) {
++			printf("CEPHEUS GPU: velocidad: %s%d: como mucho %u MHz\n", t == -1000 ? "sin temperatura " : "decimas de grado ", t, gpu_steps[speed_cap].khz / 1000);
++		}
++	}
++	while (busy && want < speed_cap && gpu_steps[want + 1].khz <= gpu_limit * 1000 + 999) {
++		++want;
++	}
++	if (want == speed_now) {
++		return;
++	}
++	const uint32_t vote[3] = { 1, want, gpu_limit && gpu_bus_ready && want > 1 ? gpu_steps[want].bus : 0 };
++	if (au_hfi("la velocidad", 30, vote, 3)) {
++		speed_now = want;
++		return;
++	}
++	speed_dead = true;
++	printf("CEPHEUS GPU: velocidad: el GMU no contesta: ya no se cambia mas\n");
++	if (want < speed_now) {                 /* too fast and it cannot be lowered: no more jobs, iOS goes on with the CPU */
++		job_dead = true;
++	}
++}
++
++/* g speed: what is voted and how fast it really goes, by the cycles that the CP counts in 20 ms */
++static void
++gpu_cmd_speed(const char *args)
++{
++	uint32_t mhz = 0;
++	while (*args == ' ') {
++		++args;
++	}
++	const bool set = *args != 0;
++	for (; *args >= '0' && *args <= '9' && mhz < 10000; ++args) {
++		mhz = 10 * mhz + (uint32_t)(*args - '0');
++	}
++	if (*args || mhz > 585) {
++		printf("CEPHEUS GPU: uso: g speed [MHz], de 0 a 585\n");
++		return;
++	}
++	if (!job_ok() || !job_idle()) {
++		return;
++	}
++	if (set) {
++		gpu_limit = mhz;
++	}
++	speed_step(true);
++	if (!job_ok() || !job_wr(AU_CORE(0x500), 1) || !job_wr(AU_CORE(0x8d0), 0)) {     /* RBBM_PERFCTR_CNTL, CP_PERFCTR_CP_SEL 0: always count */
++		return;
++	}
++	const uint32_t c = job_reg(0x400);
++	const uint64_t t = mach_absolute_time();
++	uint64_t ns;
++	delay(20000);
++	const uint32_t cycles = job_reg(0x400) - c;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns);
++	printf("CEPHEUS GPU: velocidad: pedida %u MHz, medida %llu MHz; memoria: fila %u%s; %d decimas de grado; limite %u MHz\n",
++	    gpu_steps[speed_now].khz / 1000, (uint64_t)cycles * 1000 / (ns ? ns : 1), gpu_limit && gpu_bus_ready && speed_now > 1 ? gpu_steps[speed_now].bus : 0,
++	    gpu_bus_ready ? "" : " (sin tabla: hace falta cepheusgpumhz al arrancar)", gpu_temp(), gpu_limit);
++}
++
+ enum gpu_job_result
+ cepheus_gpu_job(uint64_t root, uint32_t asid, const uint32_t *pkt, uint32_t n)
+ {
+ 	uint32_t ring[32] = { 0x70460001, 49, 0x70268000 };             /* CACHE_INVALIDATE, then CP_WAIT_FOR_IDLE: nothing left of others */
+-	if (!job_ok() || n > 29 || !job_idle() || !gpu_table(root | (uint64_t)asid << 48)) {
++	if (!job_ok() || n > 29 || !job_idle()) {
++		return GPU_JOB_LOST;
++	}
++	speed_step(true);
++	if (job_dead || !gpu_table(root | (uint64_t)asid << 48)) {
+ 		return GPU_JOB_LOST;
+ 	}
+ 	memcpy(ring + 3, pkt, 4 * n);
+@@ -2379,6 +2568,8 @@ gpu_console(const char *line)
+ 		(void)gpu_cmd_zap(gpu_cmd(line, "zap"));
+ 	} else if (gpu_cmd(line, "auto")) {
+ 		gpu_cmd_auto();
++	} else if (gpu_cmd(line, "speed")) {
++		gpu_cmd_speed(gpu_cmd(line, "speed"));
+ 	} else if (gpu_cmd(line, "gic")) {
+ 		gpu_cmd_gic();
+ 	} else if (gpu_cmd(line, "run")) {
+@@ -2404,7 +2595,7 @@ gpu_console(const char *line)
+ 	} else if (line[0] == 'r' && (line[1] == 0 || line[1] == ' ')) {
+ 		gpu_read(line + 1);
+ 	} else {
+-		printf("CEPHEUS GPU: comandos: survey | g1 | smmu [map|cb N|wtest|gtest] | r | w | wq | wm | poll | ram | rr | rw | el | scm | zap | auto | gic | run N [irq] | reset | vm [N] | ib | bad mem/op/reg/hang\n");
++		printf("CEPHEUS GPU: comandos: survey | g1 | smmu [map|cb N|wtest|gtest] | r | w | wq | wm | poll | ram | rr | rw | el | scm | zap | auto | speed [MHz] | gic | run N [irq] | reset | vm [N] | ib | bad mem/op/reg/hang\n");
+ 	}
+ }
+ 
+@@ -2426,6 +2617,14 @@ cepheus_gpu_tick(void)
+ 	if (enabled < 0) {
+ 		enabled = 0;
+ 		PE_parse_boot_argn("cepheusgpu", &enabled, sizeof(enabled));
++		PE_parse_boot_argn("cepheusgpumhz", &gpu_limit, sizeof(gpu_limit));
++	}
++	if (speed_now > 1 && speed_past(speed_used, SPEED_IDLE_MS)) {
++		cepheus_gpu_lock(true);
++		if (speed_past(speed_used, SPEED_IDLE_MS) && job_ready && !job_dead && job_idle()) {
++			speed_step(false);
++		}
++		cepheus_gpu_lock(false);
+ 	}
+ 	if (enabled != 1) {
+ 		return;
+diff --git a/bsd/dev/cepheus_gpu_vm.c b/bsd/dev/cepheus_gpu_vm.c
+index b2ebd87..fca1c07 100644
+--- a/bsd/dev/cepheus_gpu_vm.c
++++ b/bsd/dev/cepheus_gpu_vm.c
+@@ -12,6 +12,7 @@
+ #if defined(ARM64_BOARD_CONFIG_CEPHEUS)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/proc.h>
+ #include <mach/mach_time.h>
+ #include <machine/machine_routines.h>
+ #include <arm/caches_internal.h>
+@@ -403,11 +404,12 @@ cepheus_gpu_ib_test(void)
+ 
+ /* D5: what a process may ask for. Everything that it says is checked here; what its orders do is up to the SMMU and to CP_PROTECT. */
+ #define CLIENT_BUFFERS  512u            /* shortcut: kalloc_type takes 16 KiB at most; a list if Metal needs more */
+-#define CLIENT_PAGES    16384u          /* shortcut: 256 MiB per process, less than the tables hold; grow both for Metal */
++#define CLIENT_PAGES    16384u          /* 256 MiB per process */
++#define SCREEN_PAGES    28672u          /* 448 MiB for backboardd, who draws the screen (measured: 245 were not enough). shortcut: the tables hold 500 */
+ 
+ struct gpu_client {
+ 	struct gpu_vm vm;
+-	uint32_t pages;
++	uint32_t pages, limit;
+ 	struct {
+ 		uint64_t va;                    /* 0: free */
+ 		uint32_t pages;
+@@ -436,6 +438,9 @@ cepheus_gpu_open(void)
+ 	if (!c) {
+ 		return NULL;
+ 	}
++	char name[32] = "";
++	proc_selfname(name, sizeof(name));
++	c->limit = strcmp(name, "backboardd") == 0 ? SCREEN_PAGES : CLIENT_PAGES;
+ 	cepheus_gpu_lock(true);
+ 	const bool ok = cepheus_gpu_ready() && gpu_vm_create(&c->vm);
+ 	cepheus_gpu_lock(false);
+@@ -446,6 +451,12 @@ cepheus_gpu_open(void)
+ 	return c;
+ }
+ 
++uint64_t
++cepheus_gpu_bytes(const struct gpu_client *c)
++{
++	return ptoa_64(c->limit);
++}
++
+ /* The first gap where the pages fit */
+ static uint64_t
+ client_gap(const struct gpu_client *c, uint32_t pages)
+@@ -469,7 +480,7 @@ cepheus_gpu_buffer_map(struct gpu_client *c, void *owner, uint32_t pages, ppnum_
+ 	while (slot < CLIENT_BUFFERS && c->buf[slot].va) {
+ 		++slot;
+ 	}
+-	if (cepheus_gpu_ready() && slot < CLIENT_BUFFERS && pages && pages <= CLIENT_PAGES - c->pages) {
++	if (cepheus_gpu_ready() && slot < CLIENT_BUFFERS && pages && pages <= c->limit - c->pages) {
+ 		va = client_gap(c, pages);
+ 		for (; n < pages; ++n) {
+ 			const ppnum_t pn = page(owner, n);
+diff --git a/bsd/dev/cepheus_gpu_vm.h b/bsd/dev/cepheus_gpu_vm.h
+index b938578..f149dfa 100644
+--- a/bsd/dev/cepheus_gpu_vm.h
++++ b/bsd/dev/cepheus_gpu_vm.h
+@@ -30,6 +30,7 @@ void cepheus_gpu_ib_test(void);
+ struct gpu_client;
+ void cepheus_gpu_lock(bool take);
+ struct gpu_client *cepheus_gpu_open(void);              /* NULL: GPU off, or no room */
++uint64_t cepheus_gpu_bytes(const struct gpu_client *c);  /* how much it may have */
+ /* Gives an address to pages [0, pages) of owner; page() tells where they are. 0: no room, and owner is not used. */
+ uint64_t cepheus_gpu_buffer_map(struct gpu_client *c, void *owner, uint32_t pages, ppnum_t (*page)(void *owner, uint32_t i));
+ /* The owner of the buffer, that may now be released; NULL: there is no such buffer, or the GPU might still reach it */
+diff --git a/iokit/Kernel/arm/NabuMetal.cpp b/iokit/Kernel/arm/NabuMetal.cpp
+index e2b51d0..1df3086 100644
+--- a/iokit/Kernel/arm/NabuMetal.cpp
++++ b/iokit/Kernel/arm/NabuMetal.cpp
+@@ -58,7 +58,6 @@ IOAcceleratorES::start(IOService *provider)
+  * the process cleans it before a job and drops it after, with DC CIVAC, which XNU lets programs use.
+  */
+ #define CEPHEUS_GPU_TYPE        0x43504755      /* 'CPGU' */
+-#define CEPHEUS_GPU_BYTES       (256ull << 20)
+ 
+ class CepheusGpuClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(CepheusGpuClient);
+@@ -177,7 +176,7 @@ CepheusGpuClient::clientClose(void)
+ IOReturn
+ CepheusGpuClient::create(uint64_t size, uint64_t *out)
+ {
+-	if (size == 0 || size > CEPHEUS_GPU_BYTES) {
++	if (size == 0 || size > cepheus_gpu_bytes(fClient)) {
+ 		return kIOReturnBadArgument;
+ 	}
+ 	size = round_page_64(size);
+@@ -207,7 +206,7 @@ CepheusGpuClient::create(uint64_t size, uint64_t *out)
+ IOReturn
+ CepheusGpuClient::lend(uint64_t address, uint64_t size, uint64_t *out)
+ {
+-	if (address == 0 || ((address | size) & PAGE_MASK) || size == 0 || size > CEPHEUS_GPU_BYTES || address + size < address) {
++	if (address == 0 || ((address | size) & PAGE_MASK) || size == 0 || size > cepheus_gpu_bytes(fClient) || address + size < address) {
+ 		return kIOReturnBadArgument;
+ 	}
+ 	IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(address, size, kIODirectionInOut, fTask);
+@@ -256,7 +255,7 @@ CepheusGpuClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a
+ 	} else if (selector == 0) {
+ 		out[0] = 1;
+ 		out[1] = 0x06040000;
+-		out[2] = CEPHEUS_GPU_BYTES;
++		out[2] = cepheus_gpu_bytes(fClient);
+ 	} else if (selector == 1) {
+ 		result = create(in[0], out);
+ 	} else if (selector == 2) {
