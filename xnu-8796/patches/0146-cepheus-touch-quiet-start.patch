@@ -1,0 +1,180 @@
+diff --git a/bsd/dev/cepheus_ts.c b/bsd/dev/cepheus_ts.c
+index 974a09b..d9d5bda 100644
+--- a/bsd/dev/cepheus_ts.c
++++ b/bsd/dev/cepheus_ts.c
+@@ -63,7 +63,10 @@ void cepheus_ts_init(void);
+ #define TS_EV_STATUS    0x43u           /* 43 05 3x came around the ghost fingers after which the IC went silent (seen twice) */
+ #define TS_EV_SIZE      8u
+ #define TS_GHOSTS       6               /* so many fingers at once are not real */
+-#define TS_CUT_GAP_S    10u             /* at least this long between two power cuts for doubt */
++#define TS_CUT_GAP_S    10u             /* at least this long between two power cuts for doubt; doubles while they go on */
++#define TS_CUT_GAP_MAX  320u
++#define TS_NOTICE_S     3u              /* a 43 05 3x alone is mostly harmless: a touch within this time clears it */
++#define TS_HUSH_MS      1500u           /* after a start, touches wait for its calibration, this long at most */
+ #define TS_AVDD_MV      1800u
+ #define TS_EV_LEFT      0x1fu           /* byte 7: how many events wait behind this one */
+ #define TS_BATCH        10u             /* events per read, at most */
+@@ -120,7 +123,8 @@ static struct {
+ 	vm_offset_t se, gcc;
+ 	bool dead;
+ 	int stage;
+-	uint32_t irq_status, irq_last, active;
++	uint32_t irq_status, irq_last;
++	uint32_t active, told;          /* fingers the IC sees, fingers iOS was told of */
+ 	unsigned sent, got;
+ 	int x[TS_MAX], y[TS_MAX];
+ } ts;
+@@ -129,6 +133,10 @@ static bool ts_ready;                       /* stage 1 done: supplies on, pins m
+ static bool ts_rescan;                      /* the IC said "controller ready": it reset, scanning must be switched on again */
+ static bool ts_doubt;                       /* it saw fingers that are not there, or calibrated itself again: do not trust it */
+ static volatile bool ts_dark;               /* the display was just switched off */
++static uint64_t ts_notice;                  /* it calibrated itself again: doubt from this time on, unless a touch comes first */
++static bool ts_starting;                    /* scanning was switched on, and 43 05 21 has not come yet */
++static bool ts_hush;                        /* the fingers of now are not real: iOS is not told until all are gone */
++static uint64_t ts_hush_end;                /* or until this time */
+ static bool ts_seen;                        /* a finger was reported since the display went off the last time */
+ static bool ts_dir;                         /* false: SDA = gpio55, SCL = gpio56; true: swapped */
+ static const bool ts_use_geni = false;     /* SE17 has no FIFO interface; see the header comment */
+@@ -847,22 +855,39 @@ ts_report(uint32_t mask, const int *x, const int *y)
+ 	if (ts.stage < 4) {
+ 		return;
+ 	}
++	if (ts_hush && ((!ts_starting && !mask) ||
++	    (mach_absolute_time() >= ts_hush_end && __builtin_popcount(mask) < TS_GHOSTS))) {
++		ts_hush = ts_starting = false;
++	}
++	uint32_t tell = ts_hush ? 0 : mask;
+ 	for (unsigned id = 0; id < TS_MAX; ++id) {
+ 		uint32_t bit = 1u << id;
+-		if (mask & bit) {
+-			if (!(ts.active & bit) || x[id] != ts.x[id] || y[id] != ts.y[id]) {
++		if (tell & bit) {
++			if (!(ts.told & bit) || x[id] != ts.x[id] || y[id] != ts.y[id]) {
+ 				cepheus_hid_touch((int)id, 1, x[id], y[id]);
+ 			}
+-			ts.x[id] = x[id];
+-			ts.y[id] = y[id];
+ 			ts_seen = true;
+-		} else if (ts.active & bit) {
++			ts_notice = 0;
++		} else if (ts.told & bit) {
+ 			cepheus_hid_touch((int)id, 0, ts.x[id], ts.y[id]);
+ 		}
++		if (mask & bit) {
++			ts.x[id] = x[id];
++			ts.y[id] = y[id];
++		}
+ 	}
++	ts.told = tell;
+ 	ts.active = mask;
+ }
+ 
++/* Keep the fingers from iOS until they are all gone, or for ms (longer if they are too many). Those it knows of are lifted by the next ts_report. */
++static void
++ts_hush_for(unsigned ms)
++{
++	ts_hush = true;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &ts_hush_end);
++}
++
+ /* One 8-byte event. Touch events: type, finger in the high nibble of byte 1 (the low one is the kind of contact), x, y in 2 to 4. */
+ static void
+ ts_parse_event(const uint8_t *ev, uint32_t *mask, int *x, int *y)
+@@ -910,10 +935,18 @@ ts_take_event(const uint8_t *ev, uint32_t *mask, int *x, int *y)
+ 	}
+ 	ts_parse_event(ev, mask, x, y);
+ 	if (enter && __builtin_popcount(*mask) >= TS_GHOSTS) {
+-		ts_doubt = true;
++		if (!ts_hush) {
++			ts_hush_for(TS_HUSH_MS);
++		}
++		if (!ts_starting) {             /* ghosts before the calibration of a start did no harm (seen in several boots) */
++			ts_doubt = true;
++		}
+ 	} else if (ev[0] == TS_EV_STATUS && ev[1] == 0x05) {
+-		/* 43 05 21 ends the calibration of a start: ghosts before it did no harm (seen in several boots). */
+-		ts_doubt = (ev[2] >> 4) == 3 || (ts_doubt && ev[2] != 0x21);
++		if (ev[2] == 0x21) {
++			ts_starting = false;    /* the calibration of a start is done */
++		} else if ((ev[2] >> 4) == 3 && !ts_notice) {
++			clock_interval_to_deadline(TS_NOTICE_S, NSEC_PER_SEC, &ts_notice);
++		}
+ 	}
+ 	if (ev[0] == TS_EV_READY) {
+ 		*mask = 0;                      /* the IC started again: it forgot its fingers */
+@@ -952,12 +985,20 @@ ts_drain(bool log_all)
+ 		if (left) {
+ 			err = ts_read(TS_FIFO_READ, buf + TS_EV_SIZE, left * TS_EV_SIZE);       /* an error must not lose the first event */
+ 		}
++		unsigned down = (unsigned)__builtin_popcount(mask);
++		for (unsigned k = 0; k <= (err ? 0 : left); ++k) {
++			down += buf[k * TS_EV_SIZE] == TS_EV_ENTER ? 1u : 0u;
++			down -= buf[k * TS_EV_SIZE] == TS_EV_LEAVE && down ? 1u : 0u;
++			if (down >= TS_GHOSTS && !ts_hush) {
++				ts_hush_for(TS_HUSH_MS);        /* before iOS is told of the first of them */
++			}
++		}
+ 		for (unsigned k = 0; k <= (err ? 0 : left); ++k) {
+ 			const uint8_t *ev = &buf[k * TS_EV_SIZE];
+ 			if (ev[0] == TS_EV_NONE) {
+ 				continue;
+ 			}
+-			if ((log_all || logged < 40 || ev[0] == TS_EV_ERROR) && logged < 400) {
++			if ((log_all || logged < 40 || ev[0] == TS_EV_ERROR || ev[0] == TS_EV_STATUS) && logged < 400) {
+ 				printf("CEPHEUS TS: event %02x %02x %02x %02x %02x %02x %02x %02x\n", ev[0], ev[1], ev[2], ev[3], ev[4],
+ 				    ev[5], ev[6], ev[7]);
+ 				++logged;
+@@ -1028,6 +1069,9 @@ ts_power_cycle(const char *why)
+ 	int scan = ts_scan_on();
+ 	ts_rescan = false;
+ 	ts_doubt = false;
++	ts_notice = 0;
++	ts_starting = true;
++	ts_hush_for(TS_HUSH_MS);
+ 	++count;
+ 	printf("CEPHEUS TS: power cut %u (%s): avdd off err=%d on err=%d, %s, read err=%d, scan mode on err=%d\n", count, why, off, on,
+ 	    ready ? "ready" : "NOT READY", err, scan);
+@@ -1326,9 +1370,12 @@ ts_thread(void *arg, wait_result_t result)
+ 	/* Stage 4: sense on and report touches. */
+ 	int cerr = ts_scan_on();
+ 	ts_rescan = false;
++	ts_starting = true;
++	ts_hush_for(TS_HUSH_MS);
+ 	printf("CEPHEUS TS: scan mode on err=%d; polling\n", cerr);
+ 	unsigned ticks = 0, polls = 0, lows = 0, shown = 0, reads = 0, told = 0;
+-	uint64_t start = 0, busy = 0, next_cut = 0;
++	uint64_t start = 0, busy = 0, next_cut = 0, calm = 0;
++	unsigned gap = TS_CUT_GAP_S;
+ 	errors = 0;
+ 	ts_dark = false;
+ 	ts_doubt = false;
+@@ -1343,10 +1390,19 @@ ts_thread(void *arg, wait_result_t result)
+ 			ts_dark = false;
+ 			ts_seen = false;
+ 		}
++		if (ts_notice && mach_absolute_time() >= ts_notice) {
++			ts_notice = 0;
++			ts_doubt = true;
++		}
+ 		if (cut && (silent || (ts_doubt && !ts.active && mach_absolute_time() >= next_cut))) {
+ 			ts_power_cycle(silent ? "no touch while the display was on" : "ghost fingers or new calibration");
+ 			ts_seen = false;
+-			clock_interval_to_deadline(TS_CUT_GAP_S, NSEC_PER_SEC, &next_cut);
++			if (!silent) {
++				/* The cuts do not cure it if they follow one another: make them rare. */
++				gap = mach_absolute_time() >= calm ? TS_CUT_GAP_S : gap >= TS_CUT_GAP_MAX ? gap : gap * 2u;
++				clock_interval_to_deadline(gap, NSEC_PER_SEC, &next_cut);
++				clock_interval_to_deadline(gap * 4u, NSEC_PER_SEC, &calm);
++			}
+ 		}
+ 		bool irq_low = !(ts_rd(ts_find(122)->va, 4) & 1u);
+ 		++polls;
+@@ -1359,6 +1415,8 @@ ts_thread(void *arg, wait_result_t result)
+ 		if (ts_rescan) {
+ 			ts_rescan = false;
+ 			printf("CEPHEUS TS: the IC reset (controller ready), scan mode on again: err=%d\n", ts_scan_on());
++			ts_starting = true;
++			ts_hush_for(TS_HUSH_MS);
+ 		}
+ 		/* The IRQ line stays low while events wait. Read without it now and then, sooner with a finger on the glass. */
+ 		if (irq_low || (++ticks % (ts.active ? 15u : 125u)) == 0) {
