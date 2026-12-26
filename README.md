@@ -2,10 +2,10 @@
 
 **Port of iOS/XNU (xnu-8796, iOS 16) to the Xiaomi Mi 9 (`cepheus`, Snapdragon 855 / SM8150).**
 
-> **Status (2026-11-02): iOS 16.7.16 boots on the Mi 9 and reaches the home screen with icons.** Settings opens, the buttons reach iOS and the
-> physical touch delivers touches (the first one was confirmed in the log). No GPU: iOS draws on the CPU. No Wi-Fi, audio, battery or sensors.
-> Details of the latest stretch in `docs/progreso-2026-11-02.md`. The GPU (Adreno 640) lives in the separate repo `ios-cepheus-gpu`.
-> Read `MIGRATION.md` before touching anything. For the detailed status, see `STATUS.md` and `TODO-MEASURE.md`.
+> **Status (2026-12-26): iOS 16.7.16 boots on the Mi 9 and reaches the home screen, with touch, the three buttons, 8 cores and 3 GB of memory.**
+> The GPU (Adreno 640) powers up by itself and CoreAnimation has drawn with it in a test, but **the screen is still drawn by the CPU**, so iOS is not smooth yet.
+> No Wi-Fi, sound, battery or sensors. Next, in this order: finish Metal, Wi-Fi, sound and battery.
+> Current state in `STATUS.md`, measurements in `docs/progress-2026-12-26.md`, open faults in `docs/known-issues.md`. Read `MIGRATION.md` before touching anything.
 
 ## Boot chain
 
@@ -23,7 +23,7 @@ It replaces ios-sweet's own shim (kept in `legacy/sweet-shim/`).
 | PMIC | PM8150 / PM8150B / PM8150L |
 | Display | 1080x2340, panel `SS NOTCH FHD EA8074` (command mode) |
 | Touch | STMicro FTS, I²C `0x49`, GENI SE17 bus (`i2c@c8c000`) |
-| Buttons | Volume and power through PM8150; volume+ = GPIO6, SID 0 (patch `0084`, not verified on the phone) |
+| Buttons | Volume and power through PM8150; volume+ = GPIO6, SID 0 (patch `0095`, verified) |
 | UFS | `ufshc@1d84000` |
 | GIC-v3 | GICD `0x17a00000`, GICR `0x17a60000` |
 
@@ -59,11 +59,15 @@ It replaces ios-sweet's own shim (kept in `legacy/sweet-shim/`).
 - [x] Input from the PC over UDP, port 5141 (`0106`; `scripts/phone-touch.py`)
 - [x] Touch chip debug console over UDP (`0107`; `scripts/ts-console.py` and `scripts/ts-poll.py`)
 - [x] **Milestone 3 (partial):** SpringBoard reaches the home screen, opens Settings and physical touches reach iOS (`CEPHEUS HID: touch` in the log)
+- [x] Faster touch reads and a start delay that can be set (`0131`, `cepheustsdelay`)
 - [ ] Validate prolonged use with the finger: coordinate scale and the "lift" event (`33`, assumed from the pattern)
 
 ### Phase 4: Extras
 - [x] USB ECM to read logs over the network
 - [x] `0110` verified (2026-11-02): after `usbipd detach`/`attach` the device re-enumerates and the network comes back (the IP has to be set again if `sweet-usbnet.sh` does not do it)
+- [x] 8 cores (`cpus=8`), CPU clocks and a temperature guard (`0128`, `0130`)
+- [x] 3 GB of memory for iOS instead of 512 MB (`0135`): it was the main cause of the lag
+- [x] Panel refreshed at 60 Hz (`cepheusfb_hz=60`)
 - [ ] Date and time (iOS boots on December 31st: there is no RTC)
 - [ ] iOS network over the USB cable (today only the log uses it)
 - [ ] Panel in command mode (without DSC)
@@ -75,8 +79,11 @@ It replaces ios-sweet's own shim (kept in `legacy/sweet-shim/`).
 - [x] Read-only register console over UDP (`0109`)
 - [x] `0111` verified (2026-11-02): the full `survey` no longer panics; the GPU is off (G0 inventory in `ios-cepheus-gpu`)
 - [x] G1 (2026-11-03): CX domain and GMU clocks on; GMU registers readable (patch `0112`)
-- [ ] G2 GMU SMMU and its firmware; G3 HFI and GX; G4 SQE and zap (TrustZone); G5 minimal command
-- [ ] Make iOS use that GPU: no guarantee (AdrenoMetal is tied to the iPadOS 17.7.11 ABI)
+- [x] G2 to G5 (2026-12-23): GMU firmware, power, command processor, zap shader through TrustZone and a first command
+- [x] D1 to D5: power-up without the PC, jobs with a time limit, reset after a hang, memory per process, access from iOS processes (`0121` to `0129`)
+- [x] Turnip (Vulkan) inside iOS, and iOS shaders with the same image as on the PC
+- [x] Drawing into a screen surface (`0133`), and CoreAnimation with our Metal inside SpringBoard, as a test in memory
+- [ ] `backboardd` drawing the screen with the GPU: written, off by default, no result on the phone yet
 
 ### Pending decisions
 - [x] iOS may occupy `userdata` (approved on 2026-10-15); confirm each destructive step before running it
@@ -88,15 +95,17 @@ It replaces ios-sweet's own shim (kept in `legacy/sweet-shim/`).
 | Path | Contents |
 | --- | --- |
 | `board.toml` | Board description (**see the measurement warning in `MIGRATION.md`**) |
-| `xnu-8796/patches/` | Patch series applied by the CI (0001-0082 and 0084-0112) |
+| `xnu-8796/patches/` | Patch series applied by the CI (0001-0082 and 0084-0135); list in `docs/kernel-patches.md` |
 | `xnu-8796/patches-extra/` | Ported debug patches from the previous repo; **not** applied by default |
 | `uefi/`, `docs/uefi-cepheus.md` | Mu-Silicium patch (`cepheusPkg` + UniXNU/DarwinBoot) and build recipe |
 | `xnu-8796/patches-disabled/` | Patches disabled on purpose (hardware the Mi 9 does not have) |
 | `scripts/`, `kits/`, `configs/` | ADT, payload, platform and defconfig |
 | `scripts/phone-touch.py`, `ts-console.py`, `ts-poll.py` | PC tools: touch iOS and debug the touch chip over UDP |
-| `docs/progreso-*.md` | Progress log by stretches |
+| `docs/progreso-*.md`, `docs/progress-*.md` | Progress log by stretches |
 | `.github/workflows/` | CI (`build-kernel-8796.yml` is the one for xnu-8796) |
-| `STATUS.md`, `TODO-MEASURE.md` | Status and measurement list (translated) |
+| `STATUS.md`, `docs/known-issues.md` | Current status and open faults |
+| `CHECKLIST.md` | Task list, in Spanish |
+| `TODO-MEASURE.md` | Measurement list from October (translated) |
 | `docs/` | Technical notes (originally in Spanish, now in English); `docs/original-zh/` keeps the Chinese originals |
 | `docs/ios-sweet-legacy/` | The full log of the previous port |
 | `legacy/` | The previous shim, tools and own patches |
@@ -116,6 +125,9 @@ It replaces ios-sweet's own shim (kept in `legacy/sweet-shim/`).
 - The live log only collects what is printed once the PC already has an IP: start `sweet-usbnet.sh` before `fastboot boot`.
 - The legacy USB driver lost the network when the device re-enumerated (any `usbipd detach`/`attach`); fix `0110`, verified.
 - The touch SE17 is GPI-DMA only (`GENI_IF_DISABLE_RO` stays at 1): I²C goes over GPIO.
+- The boot argument line holds 607 characters; the rest is cut without a warning.
+- The memory iOS gets is `darwinboot-memory-size` in the ADT. `board.toml` still says 512 MB (`owned_memory_size`). With 3 GB the addresses go above 4 GiB, and that needs patch `0135`.
+- With `cepheusbig` or `cepheustrace` on, iOS felt slower: use `cepheusbig=0 cepheustrace=0`.
 - A register read outside the mapped window is a kernel access fault (panic): check the offset against the size.
 
 ## Flashing and booting
@@ -124,6 +136,8 @@ Only `cust` is written (kernel and configuration); `userdata`, with iOS, is not 
 
 1. **WSL:** CI kernel in `out/kernel.macho` and a payload with touch enabled (`cepheusts=4`):
    `bash scripts/make-cepheus-cust-payload.sh out/kernel.macho out/kernel.macho.adt.fixed out/cust-payload.img`, and copy it to `out\` on Windows.
+   The script writes `cpus=1` and no touch: add the arguments of `docs/progress-2026-12-26.md` to its `args` line. For 3 GB, generate the ADT with
+   `--owned-memory-size 0xC0000000` and use a kernel with `0135`.
 2. **Window A (WSL), before booting:** `sudo modprobe cdc_ether`, `sudo -v` and
    `bash legacy/sweet-tools/sweet-usbnet.sh logs/liveN.txt`. Whatever the kernel prints before the PC has an IP is lost.
 3. **Window C (CMD), phone in fastboot (Vol− + Power), inside `out\`:**

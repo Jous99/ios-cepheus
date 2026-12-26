@@ -1,28 +1,42 @@
-# Status summary (cepheus)
+# Status (2026-12-26)
 
-> This repo was adapted from the nabu port skeleton (2026-10-23). The original nabu status log is in
-> `docs/nabu-reference/STATUS.md`. The Chinese original of this file is in `docs/original-zh/STATUS.md`.
+Everything here was measured on the Mi 9 unless it says otherwise. The details and numbers are in `docs/progress-2026-12-26.md`,
+the patch list in `docs/kernel-patches.md` and the open faults in `docs/known-issues.md`.
 
-## Current state: skeleton complete, measurements on the real phone still missing
+## Working on the phone
 
-- [x] Copied and renamed from nabu: configs / kits / scripts / CI workflow
-- [x] The contents of the 83 XNU patches renamed uniformly (the cepheus-fbcon / cepheus_early symbol chain is consistent)
-- [x] `scripts/make-cepheus-adt.py` finished (includes the /cepheus-fbcon node, verified locally)
-- [x] Workflow `MACHINE_CONFIG` changed to CEPHEUS (matches `MASTER.arm64.cepheus` from patch 0006)
-- [x] `board.toml` changed to cepheus (with TODO_MEASURE markers)
-- [x] `TODO-MEASURE.md`: list of measurements
-- [ ] Clone the Lux12138/UniXNU fork and take `make-nabu-adt.py` as the base -> `make-cepheus-adt.py`
-      (translator's note: the script already exists in `scripts/`; this item seems to have been left unchecked)
-- [ ] Measurements on the real phone: DRAM / userdata / fbcon address (see `TODO-MEASURE.md`)
-- [ ] Get the first kernel build CI to pass (no phone needed! After the push, run `workflow_dispatch` by hand)
-      - Progress of the CI fixes: ipsw pin -> hostcompat environment -> iig v1 declaration (ambiguous) -> v2 (re-signed,
-        duplicate symbols at link time) -> **v3 (current)**: the iig from Xcode 26.6 (DriverKit-440) compiles
-        `IOService.iig.cpo` / `IOUserClient.iig.cpo` inside the kernel, which already carries three forwarding definitions;
-        the hand-written definitions from the fork's `iig-method-forwarders.patch` are removed (exact inverse hunk),
-        keeping the `OSContainer` typedef in `IOService.h`. Patch =
-        `patches/macos-iig-forwarder-decls.patch`.
-- [ ] UEFI repo `uefi-cepheus` (using uefi-sheng + nabu's `firmware-patches.md` as references)
-- [ ] Bring-up in phases 1-7 (see `../notes/cepheus-plan.md` §5; that file is not in this repo)
+| Area | State |
+| --- | --- |
+| Boot | iOS 16.7.16 reaches the home screen; Settings and other apps open. Every boot is temporary (`fastboot boot`) and needs the PC |
+| CPU | 8 cores running. Clocks can be read and raised (`cepheuscpumhz`), with a temperature guard |
+| Memory | 3 GB for iOS. Until 2026-12-26 it had 512 MB of the 6 GB, and that was the main cause of the lag |
+| Screen | The panel is refreshed at 60 Hz. iOS produces fewer new images than that while it animates |
+| Input | Touch and the three buttons. Touch starts 20 s after boot with `cepheustsdelay=20` (the kernel default is 120 s) |
+| USB | Live log, touches from the PC and debug consoles over the cable |
+| GPU | Powers up by itself, runs jobs from iOS processes, each with its own GPU memory, and recovers after a hang |
+| Metal | CoreAnimation draws with our Metal inside SpringBoard, in memory, as a test |
 
-## 2026-10-25 - Migration
-Base changed to UniXNU-cepheus. See `MIGRATION.md`. Pending: measure on the Mi 9, choose the IPSW, first CI, `uefi-cepheus`.
+## Not working yet
+
+- **The screen is still drawn by the CPU.** `backboardd`, the process that composes it, does not use the GPU yet. The change is written and off by
+  default; there is no result from the phone at the time of writing. How smooth iOS will be with it is unknown.
+- No Wi-Fi, Bluetooth, sound, battery, sensors, modem or camera. No real-time clock.
+- Photos stays blank, `vmd` uses a whole core, and some apps and the wallpapers are missing (`docs/known-issues.md`).
+
+## Next, in this order
+
+1. Finish Metal: `backboardd` drawing the screen with the GPU.
+2. Wi-Fi.
+3. Sound.
+4. Battery.
+
+## Kernel builds
+
+The CI (`build-kernel-8796.yml`) builds on `macos-15`; `macos-15-intel` can be chosen in a manual run. GitHub retired `macos-14` on 2026-11-02.
+A push only starts a build if it touches `xnu-8796/patches/` or that workflow, so documentation changes do not.
+
+## Earlier
+
+The port started on 2026-10-23 from the nabu (Pad 5) skeleton and moved to the UniXNU-cepheus base on 2026-10-25 (`MIGRATION.md`).
+Logs by stretches: `docs/progreso-2026-10-27.md`, `docs/progreso-2026-11-02.md` (in Spanish) and `docs/progress-2026-12-26.md`.
+The nabu status log is in `docs/nabu-reference/STATUS.md`.

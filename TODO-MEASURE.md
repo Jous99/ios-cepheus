@@ -1,5 +1,7 @@
 # TODO-MEASURE: list of measurements on the real Xiaomi Mi 9
 
+> **October 2026 list, kept as a record.** The phone already boots iOS with 3 GB; see `STATUS.md`. The touch chip turned out to be an ST FTS.
+>
 > Chinese original: `docs/original-zh/TODO-MEASURE.md`.
 > Every item has a destination in `board.toml` or in a script. Tools: TWRP (or any recovery that allows entering the system)
 > + fastboot + a Mi 9 with the bootloader unlocked.

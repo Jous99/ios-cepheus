@@ -1,6 +1,6 @@
 # Receta: imagen UEFI + DarwinBoot para el Mi 9 (cepheus)
 
-> **Estado: el firmware compiló en WSL (2026-10-25); la imagen de arranque y el arranque en el teléfono siguen sin probar.**
+> **Estado (26/12/2026): la imagen arranca iOS en el teléfono con `fastboot boot`. Lo que sigue es el registro de octubre, cuando aún no estaba probada.**
 > (Nota anterior: Lo verificado: el parche `uefi/cepheusPkg-unixnu.patch` aplica limpio sobre
 > Mu-Silicium (2026-10-25) y `unixnu status` lee este `board.toml`. )
 > Modelo seguido: UniXNU-sheng + uefi-sheng, y las notas de nabu en `docs/firmware-patches.md`.

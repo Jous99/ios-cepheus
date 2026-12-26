@@ -1,10 +1,10 @@
 # Checklist del proyecto ios-cepheus (iOS en el Xiaomi Mi 9)
 
-Estado a 04/11/2026. Para marcar una casilla: en Forgejo, botón del lápiz (editar), cambia `[ ]` por `[x]` y guarda.
+Estado a 26/12/2026. Para marcar una casilla: en Forgejo, botón del lápiz (editar), cambia `[ ]` por `[x]` y guarda.
 
 Dificultad entre paréntesis: **fácil**, **medio**, **difícil**, **incierto** (no sé si es posible).
 
-**Orden recomendado:** la parte 1 completa (decide si la GPU es viable), después lo fácil que mejora el uso diario (hora, apps visibles, reducir movimiento, red por USB) y, con datos, seguir con las puertas de la GPU o invertir en otras partes.
+**Orden decidido:** 1) terminar Metal, para que la GPU dibuje la pantalla; 2) Wi-Fi; 3) sonido; 4) batería. Lo demás, cuando toque.
 
 ## Índice
 
@@ -26,8 +26,8 @@ Dificultad entre paréntesis. Lo de esta parte decide si la GPU es viable.
 - [x] Comprobar que el móvil tiene la consola nueva: `python3 $P zzz` debe terminar en `| rw` (fácil)
 - [x] Experimento del `S2CR`: solo acepta `TYPE = traducir` (`fallo` se ignora y `bypass` se vuelve `fallo`); `sCR0` es de solo lectura (fácil)
 - [x] Comprobar si el bit 18 de `sCR0` sigue al reloj `gcc_ddrss_gpu_axi_clk`: no lo sigue (fácil)
-- [ ] Registrar los resultados de G2b en `docs/05-m1-puertas.md` y subir (fácil)
-- [ ] Verificar que `backup-mi9` conserva las 8 copias de seguridad tras el formateo (fácil)
+- [x] Registrar los resultados de G2b en `docs/05-m1-puertas.md` y subir (fácil)
+- [x] Tener las 8 copias de seguridad tras el formateo: hechas de nuevo y verificadas el 23/12, con una segunda copia en otro disco
 
 ## 2. GPU: puertas del arranque
 
@@ -40,22 +40,36 @@ Dificultad entre paréntesis. Lo de esta parte decide si la GPU es viable.
   - [x] Validar: la SMMU no ofrece traducción por hardware (`ATOSNS = 1`); lo valida que el GMU ejecute el firmware
 - [x] G2c: cargar los 7 bloques del firmware del GMU (ITCM y DTCM por registros, los otros dos en RAM)
 - [x] G2d: soltar el reset del procesador del GMU: `FW_INIT_RESULT = 0xbabeface` (exigía `RPMH_CTRL & 0xf11`)
-- [ ] G3a: leer la base de datos de comandos de RPMh y programar el RSC y el PDC (necesita un parche de kernel: lectura de RAM física y ventanas del PDC) (difícil)
-- [ ] G3b: HFI: `HFI_CTRL_INIT`, tablas de rendimiento y de ancho de banda por la cola de comandos (difícil)
-- [ ] G3c: PLL1 a 500 MHz y dominio GX (difícil)
-- [ ] G4: SQE y zap shader (llamadas a TrustZone) (incierto, quizá imposible desde nuestro kernel)
-- [ ] G5: una orden mínima y leer el resultado (difícil)
-- [ ] Integración con iOS: controlador que haga que iOS use ese Adreno (difícil, no garantizado)
+- [x] G3: relojes, voltajes y dominio GX de la GPU (parche `0119`, superada el 23/12)
+- [x] G4: procesador de órdenes y zap shader a través de TrustZone (`0120`, superada el 23/12)
+- [x] G5: una orden mínima; la GPU escribió el valor esperado en la RAM (23/12)
+- [x] D1: encendido completo sin PC (`0121`)
+- [x] D2: órdenes con límite de tiempo (`0123`): 10.000 sin fallos
+- [x] D3: recuperación tras un cuelgue y registros protegidos (`0125`)
+- [x] D4: memoria de GPU separada por proceso (`0127`)
+- [x] D5: los procesos de iOS pueden mandar órdenes a la GPU (`0129`)
+- [x] Turnip, el controlador de Vulkan, funciona dentro de iOS
+- [x] Los shaders de iOS dibujan lo mismo en el móvil que en el PC
+- [x] La GPU dibuja en una superficie de pantalla (`0133`)
+- [x] CoreAnimation dibuja con nuestro Metal en SpringBoard, como prueba en memoria
+- [ ] `backboardd` dibuja la pantalla con la GPU: escrito y apagado por defecto, sin resultado en el móvil todavía (difícil)
 
 ## 3. Fluidez sin esperar a la GPU
 
 - [ ] Ajustes > Accesibilidad > Movimiento > **Reducir movimiento**; Pantalla y tamaño de texto > **Reducir transparencia** (fácil, sin probar en este port)
-- [ ] Comprobar cuántos núcleos arranca XNU y a qué frecuencia (`docs/pmgr-plan.md`) (medio, incierto)
-- [ ] Medir dónde se va el tiempo al dibujar: CPU, memoria, composición (medio)
+- [x] Usar los 8 núcleos (`cpus=8`); antes solo se usaba uno
+- [x] Medir y subir la frecuencia de los núcleos, con control de temperatura (`0128`, `0130`)
+- [x] Pantalla a 60 Hz (`cepheusfb_hz=60`)
+- [x] Medir dónde se va el tiempo: la causa principal era la RAM, 512 MB de los 6 GB
+- [x] Arrancar con 3 GB (`0135`)
+- [ ] Frenar `vmd`, que gasta un núcleo entero: escrito, sin compilar ni probar (medio)
+- [ ] Poner en `board.toml` y en los scripts los valores que ya se usan: 3 GB, 8 núcleos y táctil (fácil)
 
 ## 4. iOS completo: software
 
 - [ ] Apps que no aparecen: mirar la Biblioteca de apps y la búsqueda; si existen pero están ocultas, ajustar las capacidades del árbol de dispositivo (`mkadt.py`) o el diseño del inicio (fácil a medio)
+- [ ] Fotos se queda en blanco: espera a `checkpointd` (medio, incierto)
+- [ ] Faltan los fondos de pantalla (fácil a medio)
 - [ ] Decidir sobre el asistente Hello: saltado a propósito porque sin módem se bloquea esperando a CoreTelephony (difícil)
 - [ ] Activación y estado "activado" sin servidor de Apple (hoy sembrado a mano) (incierto)
 - [ ] Telefonía: `CommCenter` está eliminado; decidir si Teléfono y Mensajes se ocultan o se simulan (medio)
@@ -75,6 +89,7 @@ Dificultad entre paréntesis. Lo de esta parte decide si la GPU es viable.
 ## 6. Entrada: táctil y botones
 
 - [x] Botones y táctil físico llegando a iOS; entrada desde el PC por UDP
+- [x] El táctil se activa a los 20 segundos de arrancar (`cepheustsdelay=20`)
 - [ ] Validar el uso prolongado con el dedo: escala de coordenadas y evento de levantar (`33`, supuesto) (fácil)
 - [ ] Varios dedos y gestos: zoom, deslizar desde el borde (medio)
 
@@ -82,7 +97,7 @@ Dificultad entre paréntesis. Lo de esta parte decide si la GPU es viable.
 
 Riesgo real: un error deja el móvil sin arrancar nada hasta restaurar con `fastboot`.
 
-- [ ] Verificar las copias de `boot`, `dtbo`, `vbmeta`, `persist`, `modemst1`, `modemst2`, `fsg` y `fsc` (fácil)
+- [x] Verificar las copias de `boot`, `dtbo`, `vbmeta`, `persist`, `modemst1`, `modemst2`, `fsg` y `fsc` (fácil)
 - [ ] Comprobar el estado de `vbmeta` (verificación) con el bootloader desbloqueado (fácil)
 - [ ] Grabar `cepheus-xnu.img` en `boot` (riesgo, reversible solo con las copias)
 - [ ] Camino de vuelta a Android: restaurar `boot` y reinstalar `userdata` (medio)

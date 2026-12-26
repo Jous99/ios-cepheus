@@ -1,5 +1,8 @@
 # Migration ios-cepheus (ios-sweet) -> UniXNU-cepheus base
 
+> Record of the migration. For the current state, see `STATUS.md`. Since then the project uses the iPhone X 16.7.16 root (point 1 below) and iOS gets 3 GB
+> of memory (point 3), set in the ADT; `board.toml` has not been updated.
+
 Date: 2026-10-25. Source: the previous `ios-cepheus` repo (fork of ios-sweet, own shim). Target: UniXNU-cepheus (UEFI + DarwinBoot).
 
 ## What was found when comparing

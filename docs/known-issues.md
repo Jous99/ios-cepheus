@@ -1,16 +1,19 @@
-# Último fallo observado (foto del Mi 9, 2026-10-25, código del repo ios-cepheus anterior, basado en sweet)
+# Known issues (2026-12-26)
 
-```
-SWEET EARLY 1: arm_init entered ...
-SWEET EARLY 2: PE_init_platform
-SWEET EARLY 3: ml_parse_cpu_topology done
-SWEET EARLY 4: cpu_bootstrap done
-SWEET EARLY PANIC: Invalid ticket lock 0xfffffe0007b2.... <0x00000000 0x00000000 0x00000000 0x00000000> @lock_ticket.c:134
-ENTRY FFFFFE000747B488 | SEGS n=0000000A end=02448000 | BOOTARG pa=0244C000 top=02450000 | JUMP 000000010147B488
-XNU jumping (fbcon clears screen)
-```
-(Transcrito de una foto; algún dígito de la dirección del lock es aproximado.)
+| Issue | What is known | State |
+| --- | --- | --- |
+| iOS is not smooth | The CPU still draws the screen | Open: `backboardd` has to use the GPU |
+| Photos stays blank | Its main thread waits for `checkpointd` (measured). Hypothesis: `checkpointd` waits for `fairplayd`, which restarts in a loop | Open |
+| `vmd` (visual voicemail) uses a whole core all the time | One stack sample shows it connecting to telephony, which this port does not have. Hypothesis: it retries without a pause | A CPU limit is written, not compiled or tested |
+| Bluetooth services restart in a loop | There is no Bluetooth support in this port | Open |
+| Some apps (such as Maps) and the wallpapers are missing | Maps is not in the installed system; there is only one page of icons | Open |
+| The date is wrong after each boot | No real-time clock | Open |
+| Touch does not answer right after boot | It starts late on purpose: 120 s by default | Use `cepheustsdelay=20` |
+| Boot arguments ignored | Everything after character 607 of the line is cut without a warning | Keep the line short |
+| "Big cores first" (`0132`, `0134`) | With 512 MB it felt much slower; the cause was not isolated | Use `cepheusbig=0 cepheustrace=0` |
 
-Pista, **no confirmada**: el contenido del lock sale todo a ceros, lo que suele indicar un lock sin inicializar
-(datos estáticos sin cargar o memoria mal mapeada). Comprobar con la nueva cadena si se repite tras `cpu_bootstrap`.
-Con UniXNU, los marcadores equivalentes son `cepheus_early_mark(1..4)` (parche 0010).
+## Closed
+
+- **Kernel panic with 3 GB of memory:** a physical address was cut to 32 bits. Fixed by `0135`.
+- **`Invalid ticket lock` panic at `lock_ticket.c:134`, after `cpu_bootstrap` (2026-10-25):** seen with the kernel of the previous repo, based on ios-sweet.
+  The current base boots past that point.
