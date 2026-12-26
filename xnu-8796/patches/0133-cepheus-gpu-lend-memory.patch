@@ -1,0 +1,105 @@
+diff --git a/iokit/Kernel/arm/NabuMetal.cpp b/iokit/Kernel/arm/NabuMetal.cpp
+index 9b298bd..e2b51d0 100644
+--- a/iokit/Kernel/arm/NabuMetal.cpp
++++ b/iokit/Kernel/arm/NabuMetal.cpp
+@@ -52,7 +52,10 @@ IOAcceleratorES::start(IOService *provider)
+  *   1 new     size -> address for the GPU, address for the process
+  *   2 free    address for the GPU
+  *   3 submit  address for the GPU, words -> 0 done, 1 it touched memory that is not its own, 2 the GPU had to be reset
+- * The memory always comes from the kernel, zeroed: a process cannot name a physical page. It is not cached, for the CPU nor the GPU.
++ *   4 lend    address for the process, size -> address for the GPU; whole pages, that the process can write; 2 takes them back
++ * A process cannot name a physical page. The memory of 1 comes from the kernel, zeroed, and is not cached, for the CPU nor the GPU.
++ * The memory of 4 (an IOSurface, a buffer of Metal without a copy) is cached for the CPU and the GPU does not see that cache:
++ * the process cleans it before a job and drops it after, with DC CIVAC, which XNU lets programs use.
+  */
+ #define CEPHEUS_GPU_TYPE        0x43504755      /* 'CPGU' */
+ #define CEPHEUS_GPU_BYTES       (256ull << 20)
+@@ -66,6 +69,7 @@ class CepheusGpuClient : public IOUserClient {
+ 
+ 	void close(void);
+ 	IOReturn create(uint64_t size, uint64_t *out);
++	IOReturn lend(uint64_t address, uint64_t size, uint64_t *out);
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -118,18 +122,24 @@ CepheusGpuClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ 	return fClient != NULL;
+ }
+ 
+-/* owner is the mapping in the process, and it holds the memory */
++/* owner holds the memory: the mapping in the process of what create() made, or the wired pages of lend() */
+ static ppnum_t
+ cepheus_buffer_page(void *owner, uint32_t i)
+ {
+ 	IOByteCount length = 0;
+-	return (ppnum_t)atop(((IOMemoryMap *)owner)->getMemoryDescriptor()->getPhysicalSegment((IOByteCount)i * PAGE_SIZE, &length, kIOMemoryMapperNone));
++	IOMemoryMap *map = OSDynamicCast(IOMemoryMap, (OSObject *)owner);
++	IOMemoryDescriptor *memory = map != NULL ? map->getMemoryDescriptor() : (IOMemoryDescriptor *)owner;
++	return (ppnum_t)atop(memory->getPhysicalSegment((IOByteCount)i * PAGE_SIZE, &length, kIOMemoryMapperNone));
+ }
+ 
+ static void
+ cepheus_buffer_release(void *owner)
+ {
+-	((IOMemoryMap *)owner)->release();
++	IOMemoryDescriptor *lent = OSDynamicCast(IOMemoryDescriptor, (OSObject *)owner);
++	if (lent != NULL) {
++		lent->complete();
++	}
++	((OSObject *)owner)->release();
+ }
+ 
+ void
+@@ -193,11 +203,42 @@ CepheusGpuClient::create(uint64_t size, uint64_t *out)
+ 	return kIOReturnSuccess;
+ }
+ 
++/* fLock held. The pages stay wired, also if the process unmaps them, until it frees the address or closes. */
++IOReturn
++CepheusGpuClient::lend(uint64_t address, uint64_t size, uint64_t *out)
++{
++	if (address == 0 || ((address | size) & PAGE_MASK) || size == 0 || size > CEPHEUS_GPU_BYTES || address + size < address) {
++		return kIOReturnBadArgument;
++	}
++	IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(address, size, kIODirectionInOut, fTask);
++	if (memory == NULL) {
++		return kIOReturnVMError;                                        /* not mapped, or the process cannot write there */
++	}
++	IOReturn result = memory->prepare();
++	if (result != kIOReturnSuccess) {
++		memory->release();
++		return result;
++	}
++	/*
++	 * A page just given to the process may still have its zeros in the cache, and in the RAM what another process left. Page by
++	 * page: XNU may flush a big range by set and way, which leaves out the caches of the other cores.
++	 */
++	for (uint64_t i = 0; i < size && result == kIOReturnSuccess; i += PAGE_SIZE) {
++		result = memory->performOperation(kIOMemoryIncoherentIOFlush, i, PAGE_SIZE);
++	}
++	out[0] = result == kIOReturnSuccess ? cepheus_gpu_buffer_map(fClient, memory, (uint32_t)(size / PAGE_SIZE), cepheus_buffer_page) : 0;
++	if (out[0] == 0) {
++		cepheus_buffer_release(memory);
++		return result != kIOReturnSuccess ? result : kIOReturnNoSpace;
++	}
++	return kIOReturnSuccess;
++}
++
+ IOReturn
+ CepheusGpuClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
+ {
+-	static const struct { uint32_t in, out; } shape[] = { { 0, 3 }, { 1, 2 }, { 1, 0 }, { 2, 1 } };
++	static const struct { uint32_t in, out; } shape[] = { { 0, 3 }, { 1, 2 }, { 1, 0 }, { 2, 1 }, { 2, 1 } };
+ 	if (selector >= sizeof(shape) / sizeof(shape[0])) {
+ 		return kIOReturnUnsupported;
+ 	}
+@@ -225,6 +266,8 @@ CepheusGpuClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a
+ 		} else {
+ 			result = kIOReturnNotFound;
+ 		}
++	} else if (selector == 4) {
++		result = lend(in[0], in[1], out);
+ 	} else if (in[1] > UINT32_MAX) {
+ 		result = kIOReturnBadArgument;
+ 	} else {
